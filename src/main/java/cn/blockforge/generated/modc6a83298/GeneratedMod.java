@@ -33,6 +33,7 @@ import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.object.builder.v1.block.entity.FabricBlockEntityTypeBuilder;
 import net.fabricmc.fabric.api.object.builder.v1.entity.FabricEntityTypeBuilder;
+import net.fabricmc.fabric.api.particle.v1.FabricParticleTypes;
 import cn.blockforge.generated.modc6a83298.entity.BlackHoleOrbEntity;
 import cn.blockforge.generated.modc6a83298.entity.FlyingDoorEntity;
 import cn.blockforge.generated.modc6a83298.entity.LiquidOrbEntity;
@@ -42,9 +43,10 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.Registry;
 import net.minecraft.core.component.DataComponentType;
 import net.minecraft.core.component.DataComponents;
-import net.minecraft.core.particles.ParticleTypes;
+import net.minecraft.core.particles.SimpleParticleType;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSoundPacket;
 import net.minecraft.resources.ResourceKey;
@@ -104,6 +106,20 @@ public final class GeneratedMod implements ModInitializer {
         // 1.21.8 起所有带编解码器的组件都会随背包同步包发给客户端（没有单独的 networkRequired）。
         // 同时保留持久化编解码器：断线重连后若客户端还残留标记，登录清理逻辑会统一抹掉。
         DataComponentType.<Boolean>builder().persistent(com.mojang.serialization.Codec.BOOL).build()
+    );
+
+    /** 治疗（能力二）的绿色粒子，贴图见 textures/particle/heal_particle.png。 */
+    public static final SimpleParticleType HEAL_PARTICLE = Registry.register(
+        BuiltInRegistries.PARTICLE_TYPE,
+        ResourceLocation.fromNamespaceAndPath(MOD_ID, "heal_particle"),
+        FabricParticleTypes.simple()
+    );
+
+    /** 灵魂疗愈（能力五）的蓝色粒子，贴图见 textures/particle/soul_heal_particle.png。 */
+    public static final SimpleParticleType SOUL_HEAL_PARTICLE = Registry.register(
+        BuiltInRegistries.PARTICLE_TYPE,
+        ResourceLocation.fromNamespaceAndPath(MOD_ID, "soul_heal_particle"),
+        FabricParticleTypes.simple()
     );
     public static final ResourceKey<Item> HEALING_ITEM_KEY = ResourceKey.create(Registries.ITEM, ResourceLocation.fromNamespaceAndPath(MOD_ID, "healing_magic"));
     public static final Item HEALING_ITEM = Registry.register(
@@ -1211,7 +1227,7 @@ public final class GeneratedMod implements ModInitializer {
             announceHealTarget(player, target);
             addRegeneration(target, amplifier);
             applyDirectHeal(target, 1.0F + amplifier, true);
-            spawnTargetParticles(target, ParticleTypes.HAPPY_VILLAGER);
+            spawnTargetParticles(target, HEAL_PARTICLE);
             HEAL_HINT_AT.remove(player.getUUID()); // 找到目标：解除提示节流，下次卡住能立刻再提醒
         } else if (aimedTarget(player) != null) {
             // 瞄得挺准，只是对方满血：这不是"找不到目标"，得说清楚，免得误以为索敌坏了
@@ -1223,6 +1239,13 @@ public final class GeneratedMod implements ModInitializer {
 
     /** 上一次"正在治疗：xxx"播报给谁：换目标才重播，按住施法期间不刷屏。 */
     private static final Map<UUID, UUID> LAST_HEAL_TARGET = new HashMap<>();
+
+    /** 灵魂疗愈首次生效时发给目标的提示（左下角聊天框，淡蓝色斜体，三行一条消息）。 */
+    private static final Component SOUL_HEAL_MESSAGE = Component.literal(
+        "她将手轻轻放在你的身上，随之而来的一抹清凉拂过你的内心，汹涌的杀意被渐渐抚平\n"
+            + "你捡回了理智，暂时的......\n"
+            + "至少现在，你作为人，而不是怪物"
+    ).withStyle(ChatFormatting.AQUA, ChatFormatting.ITALIC);
 
     /** 动作栏播报当前治疗目标，让"到底治了谁"一目了然。 */
     private static void announceHealTarget(ServerPlayer player, LivingEntity target) {
@@ -1267,12 +1290,20 @@ public final class GeneratedMod implements ModInitializer {
         // 但同样吃"准星优先 + 玩家优先"，不再被身边的宠物/画灵截胡。
         LivingEntity target = target(player, false);
         if (target != null) {
+            boolean alreadySoulHealed = SOUL_HEAL_TICKS.containsKey(target.getUUID());
             player.displayClientMessage(Component.literal("灵魂疗愈：" + target.getName().getString()), true);
             target.addTag("Healed");
             SOUL_HEAL_TARGETS.put(target.getUUID(), target);
-            SOUL_HEAL_TICKS.put(target.getUUID(), 20 * 60 * 48);
+            // 48 分钟只从首次生效开始计算；持续期间再次施放不刷新剩余时间。
+            // 消息也只在这一份灵魂疗愈首次生效时发送。
+            if (!alreadySoulHealed) {
+                SOUL_HEAL_TICKS.put(target.getUUID(), 20 * 60 * 48);
+                if (target instanceof ServerPlayer healedPlayer) {
+                    healedPlayer.displayClientMessage(SOUL_HEAL_MESSAGE, false);
+                }
+            }
             // 能力五只挂 Healed 标签，不直接回血，也不添加再生效果。
-            spawnTargetParticles(target, ParticleTypes.SOUL);
+            spawnTargetParticles(target, SOUL_HEAL_PARTICLE);
             ACTION_COOLDOWNS.put(player.getUUID(), 20);
             HEAL_HINT_AT.remove(player.getUUID());
         } else {

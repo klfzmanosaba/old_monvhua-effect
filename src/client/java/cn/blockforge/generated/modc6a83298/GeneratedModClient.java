@@ -31,6 +31,7 @@ import cn.blockforge.generated.modc6a83298.client.FloatMountClient;
 import cn.blockforge.generated.modc6a83298.client.FloatQuakeState;
 import cn.blockforge.generated.modc6a83298.client.GazeBlockEntityRenderer;
 import cn.blockforge.generated.modc6a83298.client.GuardClientState;
+import cn.blockforge.generated.modc6a83298.client.HealParticle;
 import cn.blockforge.generated.modc6a83298.client.HiromagicRenderLayers;
 import cn.blockforge.generated.modc6a83298.client.InvisibleEntityRenderer;
 import cn.blockforge.generated.modc6a83298.client.LiquidClientState;
@@ -38,6 +39,7 @@ import cn.blockforge.generated.modc6a83298.client.LiquidOrbRenderer;
 import cn.blockforge.generated.modc6a83298.client.OverloadAfterimageRenderer;
 import cn.blockforge.generated.modc6a83298.client.PerceptionClientState;
 import cn.blockforge.generated.modc6a83298.client.PourClientState;
+import cn.blockforge.generated.modc6a83298.client.SoulHealParticle;
 import cn.blockforge.generated.modc6a83298.client.StackProjectileRenderer;
 import cn.blockforge.generated.modc6a83298.client.VisionClientState;
 import cn.blockforge.generated.modc6a83298.client.VisionGhostClient;
@@ -45,6 +47,7 @@ import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
+import net.fabricmc.fabric.api.client.particle.v1.ParticleFactoryRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.BlockEntityRendererRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.EntityRendererRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
@@ -187,6 +190,9 @@ public final class GeneratedModClient implements ClientModInitializer {
         // 所以既不存在"我们注册了 V 导致别人的 V 失灵"，也不存在"别人的 V 把我们挤掉"。
         // 真正动手前都先检测手中物品（见 tick 里的分流）：拿着别的模组的物品时我们什么都不拦。
         HiromagicKeyBindings.touch();
+        // 治疗 / 灵魂疗愈的贴图粒子：粒子定义文件位于 assets/hiromagic/particles/。
+        ParticleFactoryRegistry.getInstance().register(GeneratedMod.HEAL_PARTICLE, HealParticle.Provider::new);
+        ParticleFactoryRegistry.getInstance().register(GeneratedMod.SOUL_HEAL_PARTICLE, SoulHealParticle.Provider::new);
         ClientPlayNetworking.registerGlobalReceiver(HealStatePayload.ID, (payload, context) ->
             context.client().execute(() -> {
                 selected = Mth.clamp(payload.selected(), 1, 5);
