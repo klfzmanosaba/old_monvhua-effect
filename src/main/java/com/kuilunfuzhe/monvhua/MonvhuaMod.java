@@ -1,6 +1,7 @@
 package com.kuilunfuzhe.monvhua;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.kuilunfuzhe.monvhua.item.config.*;
 import com.kuilunfuzhe.monvhua.item.through.ThroughItem;
 import com.kuilunfuzhe.monvhua.network.secret.SecretPackets;
@@ -162,6 +163,91 @@ public class MonvhuaMod implements ModInitializer {
     }
 
     private final WitchcraftFeature witchcraft = new WitchcraftFeature();
+
+    private static boolean canReplyToSecretRequest(MinecraftServer server, ServerPlayer player, long requestId) {
+        return requestId > 0 && server.getPlayerList().getPlayer(player.getUUID()) == player
+                && ServerPlayNetworking.canSend(player, SecretPackets.ConfigS2C.ID);
+    }
+
+    private static void updateSecretConfig(MinecraftServer server, ServerPlayer player, SecretPackets.UpdateConfigC2S request) {
+        long requestId = request.requestId();
+        if (!canReplyToSecretRequest(server, player, requestId)) {
+            return;
+        }
+        if (!player.hasPermissions(2)) {
+            rejectSecretRequest(player, requestId, SecretPackets.Result.DENIED, "修改窃密配置需要 2 级权限");
+            return;
+        }
+
+        SecretConfig config;
+        try {
+            config = SecretConfig.update(request.json());
+        } catch (SecretConfig.ConflictException e) {
+            ServerPlayNetworking.send(player, new SecretPackets.ConfigS2C(
+                    requestId, SecretPackets.Result.CONFLICT, e.current().toJson()));
+            player.sendSystemMessage(Component.literal("§c窃密配置已被修改，本次未保存，请核对最新配置后重试。"));
+            return;
+        } catch (JsonParseException e) {
+            rejectSecretRequest(player, requestId, SecretPackets.Result.INVALID, "窃密配置无效，未保存。");
+            return;
+        } catch (IOException e) {
+            LOGGER.error("Failed to save secret.json", e);
+            rejectSecretRequest(player, requestId, SecretPackets.Result.IO_ERROR,
+                    "窃密配置读写失败，未保存。请修复服务端文件后重试。");
+            return;
+        }
+
+        String json = config.toJson();
+        ServerPlayNetworking.send(player, new SecretPackets.ConfigS2C(requestId, SecretPackets.Result.SAVED, json));
+        var packet = new SecretPackets.ConfigS2C(0, SecretPackets.Result.CURRENT, json);
+        for (ServerPlayer recipient : server.getPlayerList().getPlayers()) {
+            if (recipient != player && ServerPlayNetworking.canSend(recipient, SecretPackets.ConfigS2C.ID)) {
+                ServerPlayNetworking.send(recipient, packet);
+            }
+        }
+        var commands = server.getCommands();
+        if (commands.getDispatcher().getRoot().getChild("mindreading") == null) {
+            player.sendSystemMessage(Component.literal("§e窃密配置已保存；未找到 mindreading 命令，范围和概率未同步。"));
+            return;
+        }
+
+        var source = server.createCommandSourceStack().withPermission(4).withSuppressedOutput();
+        var failed = new StringJoiner("、");
+        for (int stage = 1; stage <= config.stages.length; stage++) {
+            boolean[] success = {false};
+            var result = source.withCallback((ok, value) -> success[0] = ok && value > 0);
+            String probability = java.math.BigDecimal.valueOf(config.getProbability(stage)).toPlainString();
+            commands.performPrefixedCommand(result, "mindreading " + stage + " " + config.getRange(stage) + " " + probability);
+            if (!success[0]) {
+                failed.add(Integer.toString(stage));
+            }
+        }
+        String status = failed.length() == 0
+                ? "§a窃密配置已保存，mindreading 范围和概率已同步。"
+                : "§e窃密配置已保存；mindreading 第 " + failed + " 阶段同步失败。";
+        player.sendSystemMessage(Component.literal(status));
+    }
+
+    private static void sendSecretConfig(MinecraftServer server, ServerPlayer player, long requestId) {
+        if (!canReplyToSecretRequest(server, player, requestId)) {
+            return;
+        }
+        try {
+            boolean editable = player.hasPermissions(2);
+            var config = SecretConfig.read(editable);
+            var result = editable ? SecretPackets.Result.CURRENT : SecretPackets.Result.READ_ONLY;
+            ServerPlayNetworking.send(player, new SecretPackets.ConfigS2C(requestId, result, config.toJson()));
+        } catch (IOException e) {
+            LOGGER.error("Failed to read secret.json", e);
+            rejectSecretRequest(player, requestId, SecretPackets.Result.IO_ERROR,
+                    "窃密配置读取失败，请修复服务端文件后重试。");
+        }
+    }
+
+    private static void rejectSecretRequest(ServerPlayer player, long requestId, SecretPackets.Result result, String message) {
+        ServerPlayNetworking.send(player, new SecretPackets.ConfigS2C(requestId, result, ""));
+        player.sendSystemMessage(Component.literal("§c" + message));
+    }
 
     @Override
     public void onInitialize() {
@@ -454,28 +540,11 @@ public class MonvhuaMod implements ModInitializer {
         });
 
         // ----- 窃密配置包接收器 -----
-        ServerPlayNetworking.registerGlobalReceiver(SecretPackets.RequestConfigC2S.ID, (packet, context) -> {
-            SecretConfig config = SecretConfig.getInstance();
-            ServerPlayNetworking.send(context.player(), new SecretPackets.ConfigS2C(config.toJson()));
-        });
+        ServerPlayNetworking.registerGlobalReceiver(SecretPackets.RequestConfigC2S.ID, (packet, context) ->
+                context.server().execute(() -> sendSecretConfig(context.server(), context.player(), packet.requestId())));
 
-        ServerPlayNetworking.registerGlobalReceiver(SecretPackets.UpdateConfigC2S.ID, (packet, context) -> {
-            context.server().execute(() -> {
-                SecretConfig newConfig = SecretConfig.fromJson(packet.json());
-                SecretConfig.setInstance(newConfig);
-                // 同步 mindreading 命令（范围/概率）
-                for (int stage = 1; stage <= newConfig.stages.length; stage++) {
-                    int range = newConfig.stages[stage-1].range;
-                    double probability = newConfig.stages[stage-1].probability;
-                    String command = "mindreading " + stage + " " + range + " " + probability;
-                    context.server().getCommands().performPrefixedCommand(context.server().createCommandSourceStack().withPermission(4), command);
-                }
-                for (ServerPlayer p : context.server().getPlayerList().getPlayers()) {
-                    ServerPlayNetworking.send(p, new SecretPackets.ConfigS2C(newConfig.toJson()));
-                }
-                context.player().displayClientMessage(Component.literal("§a窃密配置已更新，并已同步 mindreading 范围/概率"), true);
-            });
-        });
+        ServerPlayNetworking.registerGlobalReceiver(SecretPackets.UpdateConfigC2S.ID, (packet, context) ->
+                context.server().execute(() -> updateSecretConfig(context.server(), context.player(), packet)));
 
         // ===== 3. 命令注册 =====
         // ServerPlayNetworking.registerGlobalReceiver(FloatingPackets.RequestConfigC2S.ID, (packet, context) ->

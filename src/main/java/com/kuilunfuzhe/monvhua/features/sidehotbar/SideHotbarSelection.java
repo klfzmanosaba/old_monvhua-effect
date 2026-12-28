@@ -21,6 +21,7 @@ public record SideHotbarSelection(int slot) implements CustomPacketPayload {
 
     static void register() {
         PayloadTypeRegistry.playC2S().register(TYPE, CODEC);
+        PayloadTypeRegistry.playS2C().register(TYPE, CODEC);
         ServerPlayNetworking.registerGlobalReceiver(TYPE, (packet, context) -> {
             // Fabric dispatches play payload receivers on the server thread in packet order.
             var player = context.player();

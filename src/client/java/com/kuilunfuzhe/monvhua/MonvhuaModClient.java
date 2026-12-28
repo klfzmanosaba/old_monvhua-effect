@@ -28,6 +28,8 @@ import com.kuilunfuzhe.monvhua.features.paint.PaintOverlayClient;
 import com.kuilunfuzhe.monvhua.features.paint.PlayerPaintCommand;
 import com.kuilunfuzhe.monvhua.features.playerlist.PlayerListRestrictClient;
 import com.kuilunfuzhe.monvhua.features.possession.PossessionClient;
+import com.kuilunfuzhe.monvhua.features.sidehotbar.SideHotbar;
+import com.kuilunfuzhe.monvhua.features.sidehotbar.SideHotbarSelection;
 import com.kuilunfuzhe.monvhua.network.commandpanel.CommandPanelPackets;
 import com.kuilunfuzhe.monvhua.network.playerlist.PlayerListRestrictS2CPacket;
 import com.kuilunfuzhe.monvhua.features.paint.drawingboard.DrawingBoardClient;
@@ -38,7 +40,6 @@ import com.kuilunfuzhe.monvhua.gui.body.bodyback.BodyPartScreen;
 import com.kuilunfuzhe.monvhua.gui.mirror.mirrorHUD;
 import com.kuilunfuzhe.monvhua.gui.openback.OtherPlayerInventoryScreen;
 import com.kuilunfuzhe.monvhua.features.block_hole.BlockHoleClient;
-import com.kuilunfuzhe.monvhua.item.config.SecretConfig;
 import com.kuilunfuzhe.monvhua.item.commandpanel.CommandPanelItems;
 import com.kuilunfuzhe.monvhua.network.ModNetworking;
 import com.kuilunfuzhe.monvhua.network.chestlink.ChestLinkStateS2CPacket;
@@ -50,7 +51,6 @@ import com.kuilunfuzhe.monvhua.network.evil_eyes.EvilEyesPackets.AnchorDestroyC2
 // import com.kuilunfuzhe.monvhua.network.floating.FloatingPackets;
 import com.kuilunfuzhe.monvhua.network.imitate.SilenceEffectS2CPacket;
 import com.kuilunfuzhe.monvhua.gui.CombinedConfigScreen;
-import com.kuilunfuzhe.monvhua.item.config.SecretConfig;
 import com.kuilunfuzhe.monvhua.network.secret.SecretPackets;
 import com.kuilunfuzhe.monvhua.network.openback.CarryEntityPayload;
 import com.kuilunfuzhe.monvhua.network.openback.PlaceCarriedEntityPayload;
@@ -311,16 +311,15 @@ public class MonvhuaModClient implements ClientModInitializer {
         // 注册漂浮魔法能量条 HUD
         // EnergyHud.register();
 
-        // ===== 接收窃密配置同步包 =====
-        ClientPlayNetworking.registerGlobalReceiver(SecretPackets.ConfigS2C.ID, (packet, context) -> {
-            context.client().execute(() -> {
-                SecretConfig config = SecretConfig.fromJson(packet.json());
-                if (config != null) {
-                    CombinedConfigScreen.cachedSecretConfig = config;
-                    CombinedConfigScreen.receiveSecretConfig(config);
-                }
-            });
+        ClientPlayNetworking.registerGlobalReceiver(SideHotbarSelection.TYPE, (packet, context) -> {
+            if (packet.slot() >= 0 && packet.slot() < SideHotbar.SIZE && SideHotbar.isAvailable(context.player())) {
+                SideHotbar.select(context.player(), packet.slot());
+            }
         });
+
+        // ===== 接收窃密配置同步包 =====
+        ClientPlayNetworking.registerGlobalReceiver(SecretPackets.ConfigS2C.ID, (packet, context) ->
+                CombinedConfigScreen.receiveSecretConfig(context.player().connection, packet));
 
         // ===== 接收标签同步包（完全魔女化 + Floating）=====
         // ClientPlayNetworking.registerGlobalReceiver(FullWitchTagSyncS2CPacket.ID, (packet, context) -> {

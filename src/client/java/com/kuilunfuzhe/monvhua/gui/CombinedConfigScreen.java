@@ -14,8 +14,9 @@ import com.kuilunfuzhe.monvhua.item.config.InjuredBleedingConfig;
 import com.kuilunfuzhe.monvhua.item.config.MirrorConfig;
 import com.kuilunfuzhe.monvhua.item.config.PaintConfig;
 import com.kuilunfuzhe.monvhua.item.config.PlantMagicConfig;
-import com.kuilunfuzhe.monvhua.item.config.SecretConfig;
+import com.kuilunfuzhe.monvhua.item.config.SecretConfigEditor;
 import com.kuilunfuzhe.monvhua.item.config.ThroughConfig;
+import com.kuilunfuzhe.monvhua.network.SafeClientNetworking;
 import com.kuilunfuzhe.monvhua.network.dissolve.DissolvePackets;
 // import com.kuilunfuzhe.monvhua.network.floating.FloatingPackets;
 import com.kuilunfuzhe.monvhua.network.gazeguidance.RequestConfigC2SPacket;
@@ -56,8 +57,10 @@ import icyllis.modernui.widget.TextView;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.ResourceLocation;
 import org.lwjgl.glfw.GLFW;
 
@@ -84,12 +87,13 @@ public final class CombinedConfigScreen {
     private static ImitateConfig cachedImitateConfig;
     // private static FloatingConfig cachedFloatingConfig;
     private static PlantMagicConfig cachedPlantMagicConfig;
-    public static SecretConfig cachedSecretConfig;
     private static PaintConfig cachedPaintConfig;
     private static GravityConfig cachedGravityConfig;
     private static InjuredBleedingConfig cachedInjuredBleedingConfig;
     private static DissolveConfig cachedDissolveConfig;
     private static CombinedConfigFragment activeFragment;
+    private static CombinedConfigFragment secretFragment;
+    private static long nextSecretRequestId;
     private static final ScreenUiState UI_STATE = ScreenUiState.load();
     private static float uiScale = UI_STATE.uiScale;
 
@@ -98,7 +102,6 @@ public final class CombinedConfigScreen {
 
     public static void open() {
         ensureDefaults();
-        requestAllConfigs();
         Minecraft client = Minecraft.getInstance();
         if (client != null) {
             client.execute(() -> client.setScreen(MuiModApi.get().createScreen(new CombinedConfigFragment(), NON_PAUSING_CALLBACK)));
@@ -176,10 +179,15 @@ public final class CombinedConfigScreen {
         refreshActiveFragment(ConfigType.PLANT, false);
     }
 
-    public static void receiveSecretConfig(SecretConfig config) {
-        if (config == null) return;
-        cachedSecretConfig = config;
-        refreshActiveFragment(ConfigType.SECRET, false);
+    public static void receiveSecretConfig(ClientPacketListener connection, SecretPackets.ConfigS2C packet) {
+        if (Core.getUiHandlerAsync() != null) {
+            Core.postOnUiThread(() -> {
+                var fragment = secretFragment;
+                if (fragment != null && fragment.secretConnection == connection) {
+                    fragment.receiveSecretReply(packet);
+                }
+            });
+        }
     }
 
     public static void receivePaintConfig(PaintConfig config) {
@@ -213,7 +221,6 @@ public final class CombinedConfigScreen {
         if (cachedImitateConfig == null) cachedImitateConfig = new ImitateConfig();
         // if (cachedFloatingConfig == null) cachedFloatingConfig = new FloatingConfig();
         if (cachedPlantMagicConfig == null) cachedPlantMagicConfig = new PlantMagicConfig();
-        if (cachedSecretConfig == null) cachedSecretConfig = new SecretConfig();
         if (cachedPaintConfig == null) cachedPaintConfig = new PaintConfig();
         if (cachedGravityConfig == null) cachedGravityConfig = new GravityConfig();
         if (cachedInjuredBleedingConfig == null) cachedInjuredBleedingConfig = new InjuredBleedingConfig();
@@ -226,7 +233,6 @@ public final class CombinedConfigScreen {
         ClientPlayNetworking.send(new MirrorPackets.RequestConfigC2S());
         ClientPlayNetworking.send(new RequestThroughConfigC2SPacket());
         ClientPlayNetworking.send(new RequestImitateConfigC2SPacket());
-        ClientPlayNetworking.send(new SecretPackets.RequestConfigC2S());
         // ClientPlayNetworking.send(new FloatingPackets.RequestConfigC2S());
         ClientPlayNetworking.send(new PlantMagicPackets.RequestConfigC2S());
         ClientPlayNetworking.send(new PaintOverlayPackets.RequestPaintConfigC2S());
@@ -288,6 +294,11 @@ public final class CombinedConfigScreen {
         private final Map<String, EditText> sideFields = new LinkedHashMap<>();
         private boolean rebuilding;
         private boolean userTouched;
+        private final ClientPacketListener secretConnection = Minecraft.getInstance().getConnection();
+        private final SecretConfigEditor secretEditor = new SecretConfigEditor();
+        private LinearLayout secretFeedback;
+        private boolean secretInputVisible;
+        private String secretStatus;
 
         @Override
         public View onCreateView(LayoutInflater inflater, ViewGroup container, DataSet savedInstanceState) {
@@ -313,6 +324,8 @@ public final class CombinedConfigScreen {
         public void onResume() {
             super.onResume();
             activeFragment = this;
+            secretFragment = this;
+            requestSecretConfig();
             requestAllConfigs();
         }
 
@@ -327,6 +340,15 @@ public final class CombinedConfigScreen {
             super.onDestroyView();
             if (activeFragment == this) activeFragment = null;
             rootLayout = null;
+            secretFeedback = null;
+        }
+
+        @Override
+        public void onDestroy() {
+            super.onDestroy();
+            if (secretFragment == this) {
+                secretFragment = null;
+            }
         }
 
         private View createLeftColumn(Context ctx) {
@@ -388,8 +410,12 @@ public final class CombinedConfigScreen {
         }
 
         private void refreshFromExternalConfig(ConfigType changedType, boolean injuredChanged) {
-            if (rebuilding) return;
-            if (userTouched) return;
+            if (rebuilding) {
+                return;
+            }
+            if (userTouched) {
+                return;
+            }
             if (injuredChanged) {
                 if (injuredPage && centerPanel != null) rebuildCenter();
                 return;
@@ -428,6 +454,7 @@ public final class CombinedConfigScreen {
 
         private void rebuildCenter() {
             rebuilding = true;
+            secretFeedback = null;
             fields.clear();
             centerPanel.removeAllViews();
             if (injuredPage) {
@@ -560,9 +587,49 @@ public final class CombinedConfigScreen {
         // }
 
         private void buildSecret(LinearLayout parent) {
-            addField(parent, "range", "范围", cachedSecretConfig.getRange(stage));
-            addField(parent, "probability", "概率", cachedSecretConfig.getProbability(stage));
-            addSave(parent, "保存窃密", this::saveSecret);
+            var latest = secretEditor.latest();
+            secretInputVisible = secretEditor.canEdit();
+            if (secretInputVisible) {
+                int currentStage = stage;
+                addFieldView(parent, "范围", secretEditor.rangeText(currentStage),
+                        value -> secretEditor.setRangeText(currentStage, value));
+                addFieldView(parent, "概率", secretEditor.probabilityText(currentStage),
+                        value -> secretEditor.setProbabilityText(currentStage, value));
+            } else if (latest != null) {
+                parent.addView(section(getContext(), "只读：修改窃密配置需要 2 级权限"), blockParams());
+                parent.addView(label(getContext(), "范围：" + latest.getRange(stage), 13, 0xFFFFFFFF), blockParams());
+                parent.addView(label(getContext(), "概率：" + latest.getProbability(stage), 13, 0xFFFFFFFF), blockParams());
+            }
+
+            secretFeedback = vertical(getContext());
+            parent.addView(secretFeedback);
+            refreshSecretFeedback();
+        }
+
+        private void refreshSecretFeedback() {
+            if (secretFeedback == null) {
+                return;
+            }
+            secretFeedback.removeAllViews();
+            if (secretStatus != null) {
+                secretFeedback.addView(section(getContext(), secretStatus), blockParams());
+            }
+            if (secretEditor.waiting()) {
+                return;
+            }
+            if (!secretEditor.canEdit()) {
+                addSave(secretFeedback, "重新读取窃密配置", this::requestSecretConfig);
+                return;
+            }
+            if (secretEditor.hasConflict()) {
+                var latest = secretEditor.latest();
+                secretFeedback.addView(section(getContext(), "服务端配置已变更。当前阶段服务端范围："
+                        + latest.getRange(stage) + "，概率：" + latest.getProbability(stage)), blockParams());
+                secretFeedback.addView(section(getContext(), "合并时保留你修改过的值，其他项采用服务端值。合并后请核对再保存。"),
+                        blockParams());
+                addSave(secretFeedback, "合并最新配置", this::mergeSecretConfig);
+            }
+            addSave(secretFeedback, "保存窃密", this::saveSecret);
         }
 
         private void buildPlant(LinearLayout parent) {
@@ -855,6 +922,10 @@ public final class CombinedConfigScreen {
             return values.stream().filter(value -> value.startsWith(prefix)).collect(Collectors.toList());
         }
         private EditText addFieldView(LinearLayout parent, String labelText, Object value) {
+            return addFieldView(parent, labelText, value, ignored -> {});
+        }
+
+        private EditText addFieldView(LinearLayout parent, String labelText, Object value, Consumer<String> changed) {
             LinearLayout row = new LinearLayout(getContext());
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setPadding(s(2), s(2), s(2), s(2));
@@ -867,7 +938,7 @@ public final class CombinedConfigScreen {
             LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(s(132), -2);
             labelParams.setMargins(0, 0, s(8), 0);
             row.addView(label, labelParams);
-            EditText field = edit(getContext(), String.valueOf(value), ignored -> {});
+            EditText field = edit(getContext(), String.valueOf(value), changed);
             field.setSingleLine(false);
             field.setMinLines(1);
             field.setMaxLines(4);
@@ -885,7 +956,13 @@ public final class CombinedConfigScreen {
         }
 
         private boolean stageCurrentFields() {
-            if (rebuilding || injuredPage || fields.isEmpty()) {
+            if (rebuilding || injuredPage) {
+                return true;
+            }
+            if (currentType == ConfigType.SECRET) {
+                return validateSecretFields();
+            }
+            if (fields.isEmpty()) {
                 return true;
             }
             try {
@@ -896,7 +973,6 @@ public final class CombinedConfigScreen {
                     case THROUGH -> stageThroughFields();
                     case IMITATE -> stageImitateFields();
                     // case FLOATING -> stageFloatingFields();
-                    case SECRET -> stageSecretFields();
                     case PLANT -> stagePlantFields();
                     case PAINT -> stagePaintFields();
                     case GRAVITY -> stageGravityFields();
@@ -957,11 +1033,6 @@ public final class CombinedConfigScreen {
             // cachedFloatingConfig.setFlightSpeed(stage, (float) doubleField("speed"));
             // cachedFloatingConfig.setEnergyRegen(stage, doubleField("regen"));
         // }
-
-        private void stageSecretFields() {
-            cachedSecretConfig.setRange(stage, intField("range"));
-            cachedSecretConfig.setProbability(stage, doubleField("probability"));
-        }
 
         private void stagePlantFields() {
             cachedPlantMagicConfig.setLeafMoveSpeed(stage, doubleField("speed"));
@@ -1066,13 +1137,91 @@ public final class CombinedConfigScreen {
             // }
         // }
 
-        private void saveSecret() {
+        private void requestSecretConfig() {
+            if (!secretEditor.waiting()) {
+                var request = secretEditor.request(++nextSecretRequestId);
+                sendSecretRequest(request.requestId(), request, "正在读取窃密配置…");
+            }
+        }
+
+        private boolean validateSecretFields() {
+            if (!secretInputVisible) {
+                return true;
+            }
             try {
-                stageSecretFields();
-                ClientPlayNetworking.send(new SecretPackets.UpdateConfigC2S(cachedSecretConfig.toJson()));
-                message("窃密配置已提交");
+                secretEditor.validateStage(stage);
+                return true;
             } catch (NumberFormatException e) {
-                invalid();
+                secretStatus = e.getMessage();
+                refreshSecretFeedback();
+                return false;
+            }
+        }
+
+        private void saveSecret() {
+            if (!secretEditor.canEdit()) {
+                rebuildCenter();
+                return;
+            }
+            if (secretEditor.waiting()) {
+                return;
+            }
+            try {
+                var request = secretEditor.submit(++nextSecretRequestId);
+                sendSecretRequest(request.requestId(), request, "正在等待服务端保存窃密配置…");
+            } catch (NumberFormatException e) {
+                secretStatus = e.getMessage();
+                refreshSecretFeedback();
+            }
+        }
+
+        private void mergeSecretConfig() {
+            try {
+                secretEditor.mergeLatest();
+                secretStatus = "已合并草稿，尚未保存，请核对。";
+                rebuildCenter();
+            } catch (NumberFormatException e) {
+                secretStatus = e.getMessage();
+                refreshSecretFeedback();
+            }
+        }
+
+        private void sendSecretRequest(long requestId, CustomPacketPayload request, String status) {
+            secretStatus = status;
+            refreshSecretFeedback();
+            var client = Minecraft.getInstance();
+            client.execute(() -> {
+                if (client.getConnection() != secretConnection || !SafeClientNetworking.send(request)) {
+                    Core.postOnUiThread(() -> {
+                        if (secretEditor.sendFailed(requestId)) {
+                            secretStatus = "窃密配置请求未发送。请确认客户端和服务端使用配套版本后重试。";
+                            refreshSecretFeedback();
+                        }
+                    });
+                }
+            });
+        }
+
+        private void receiveSecretReply(SecretPackets.ConfigS2C packet) {
+            var oldBase = secretEditor.base();
+            if (!secretEditor.receive(packet)) {
+                return;
+            }
+            if (packet.requestId() != 0) {
+                secretStatus = switch (packet.result()) {
+                    case CURRENT, READ_ONLY -> null;
+                    case SAVED -> secretEditor.hasEdits() ? "上次提交已保存；后续编辑尚未保存。" : "上次提交已保存。";
+                    case CONFLICT -> "服务端配置已变更，本次未保存，草稿已保留。";
+                    case IO_ERROR -> "窃密配置读写失败。请修复服务端文件后重试；未保存的草稿仍保留。";
+                    case INVALID -> "服务端拒绝了无效配置，草稿已保留。";
+                    case DENIED -> "修改窃密配置需要 2 级权限，草稿已保留。";
+                };
+            }
+            if (secretFeedback != null && (!secretInputVisible || !secretEditor.canEdit()
+                    || (oldBase != secretEditor.base() && !secretEditor.hasEdits()))) {
+                rebuildCenter();
+            } else {
+                refreshSecretFeedback();
             }
         }
 
@@ -1152,6 +1301,9 @@ public final class CombinedConfigScreen {
         }
 
         private void applyUiScaleFromField() {
+            if (!injuredPage && currentType == ConfigType.SECRET && !stageCurrentFields()) {
+                return;
+            }
             try {
                 uiScale = Math.clamp(Float.parseFloat(text(uiScaleField)), 0.6F, 1.6F);
                 UI_STATE.uiScale = uiScale;
