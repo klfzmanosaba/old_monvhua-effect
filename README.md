@@ -1,6 +1,8 @@
 # 魔女化（Monvhua）
 
-[![Version](https://img.shields.io/badge/version-1.0.14-blue.svg)](https://github.com/l4nternnn/monvhua-effect/releases)
+**本项目代码几乎全部由 AI 编写。开发者本人主要提供思路并组织 AI 辅助开发，不具备完整审查全部代码的能力。介意者请勿使用。**
+
+[![Version](https://img.shields.io/badge/version-1.0.43-blue.svg)](https://github.com/l4nternnn/monvhua-effect/releases)
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.21.8-62B47A?logo=minecraft&logoColor=white)](https://www.minecraft.net/)
 [![Fabric](https://img.shields.io/badge/Loader-Fabric-DBB69B)](https://fabricmc.net/)
 [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
@@ -9,7 +11,7 @@
 > 再围绕阶段数值挂上千里眼、模仿、搬运、身体部件、镜像、重力、绘画、穿墙等一整套能力。
 > **客户端与服务端都必须安装。**
 
-- 模组 ID `monvhua`｜当前版本 `1.0.14`｜作者 kuilunfuzhe、shushuwonie
+- 模组 ID `monvhua`｜当前版本 `1.0.43`｜作者 kuilunfuzhe、shushuwonie
 - 仓库：<https://github.com/l4nternnn/monvhua-effect>
 
 ## 架构总览
@@ -131,7 +133,7 @@
 | --- | --- | --- |
 | 魔女化阶段 | 计分板驱动 112 个显示效果、阶段提示与角色台词 | 计分板 + tag |
 | 千里眼 | 标记实体与锚点、观看目标视角、洞察印记与能量管理 | `monvhua:clairvoyance`、`V` 键 |
-| 补魔法 | 按玩家标签自动补发魔法物品 | `player` 和规则标签，输入 `/magic` 配置 |
+| 补魔法 | 按玩家标签自动补发魔法物品，退出后停止该次登录的补发任务 | `player` 和规则标签，输入 `/magic` 配置 |
 | 视线诱导 | 用魔法棒制造视线焦点，强迫被标记实体看向焦点 | `monvhua:magic_stick` 长按右键 |
 | 模仿 | 扮演 15 个角色（含「典狱长」）、声波震荡与静音 | `monvhua:imitate_book` |
 | 搬运 | 抱起玩家／生物，含完整的抱姿、相机与渲染重定向 | 潜行空手右键生物 |
@@ -143,7 +145,7 @@
 | 重力 | 定向受力／表面行走两种逻辑、区域重力与反转区域，配套倒置方块／流体渲染 | `monvhua:gravity_wand`、Ctrl+滚轮、Ctrl+中键 + 命令 |
 | 传送门 | 框架围成的成对光门，另有远程区块推流视图 | 方块 + 界面 |
 | 绘画与涂鸦 | 在方块面、玩家皮肤与模型上逐像素绘制、图片导入 | 画笔／喷漆罐／油漆桶 |
-| 画板 | 可放置的两格高像素画板，自带完整绘制界面 | `monvhua:drawing_board` |
+| 画板 | 每幅成画只用一张空白画纸。单张纸可原位保存，整叠拆出一张需要背包空位；放不下不扣纸 | `monvhua:drawing_board` |
 | 文字区域 | 2D HUD 文字组与背景图；区域与配置来自服务端 | 进入区域自动播放 / `U` 键 → 配置面板 |
 | 区域提示 | 自定义区域、进入提示、线框与自定义 HUD | `monvhua:area_tip_stick` |
 | 活动气泡 | 聊天／写字／开箱／吃东西／睡觉时的头顶气泡与头像 | 自动 |
@@ -291,8 +293,8 @@
 | `/clairvoyance-body-give_肢体获取 <target> <source> <all_全部\|part> [slim_纤细]` | OP | 把来源玩家的身体部件给予目标玩家 |
 | `/clairvoyance-body-give_肢体获取 <target> localskin_内置 <skinName> <all_全部\|part> [slim_纤细]` | OP | 使用内置皮肤生成身体部件 |
 | `/clairvoyance-body-replace_肢体替换 localskin_内置 <skin> \| player_玩家 <name> [slim_纤细]` | OP | 替换周围 3 格内的部件展示实体 |
-| `/clairvoyance-body-replace_肢体替换 split_分离` | OP | 把整体展示实体拆分为头、躯干与四肢 |
-| `/clairvoyance-body-merge_肢体合并` | OP | 合并附近的部件展示实体 |
+| `/clairvoyance-body-replace_肢体替换 split_分离` | OP | 拆回六个部位，恢复合并时各自的名字、皮肤和手臂模型。旧躯体没有分部位记录时沿用整体外观 |
+| `/clairvoyance-body-merge_肢体合并` | OP | 合并附近的六个部件，只保留躯干背包。其他部位的背包有物品或无法读取时取消合并；其空背包拆回后不保留。拆合时会关闭背包界面 |
 | `/clairvoyance-body-clear-inventory-entities_清除背包实体 [<radius>]` | OP | 清除附近背包中的部件实体（默认 4，范围 0.5–64） |
 | `/monvhua-skeletal-pose_骨骼姿态 <pos> <pitch> <yaw> <roll>` | OP | 设置骨骼身体方块姿态（各轴 -180–180） |
 | `/clairvoyance-mirror_镜像 set_设置 <1\|2> hspos_设定点 <pos>` | OP | 设置镜面槽位触发点 |
@@ -352,6 +354,14 @@
 | `/monvhua-archive apply <tag> [<timestamp>]` | OP | 恢复到最近批次或指定时间戳批次 |
 | `/restrict_限制 playerlist_玩家列表 <true\|false>` | OP | 全局开关生存／冒险玩家的 Tab 列表限制 |
 
+玩家存档恢复前会先检查整批目标的物品、维度、状态和计分项。生命值等游戏自动计算的只读分数不写入新存档。旧档中的生命值分数（如 `xl`）由游戏按恢复后的生命值重新计算；缺失计分项、其他只读计分项或关键数据不全时会拒绝恢复。编辑预览保留原批次，旧版编辑时已丢失的批次标记无法自动补回。
+
+「撤回」按目标玩家记录，只能撤回最近一次成功的恢复或本人背包编辑。失败、点击空槽或重复应用相同状态不会取代上一次记录，撤回成功后不能再次撤回。旧版无法确认成功的撤回记录不再使用。离线目标在下次上线时才执行，收到排队提示不等于已经恢复。
+
+玩家存档面板需要客户端和服务端都更新至 1.0.43。应用或编辑时如果预览已过期，请刷新，重新核对后确认。每次点击等服务端确认后才更新手上的物品。关闭面板后再次打开仍能取回手上物品，断线前请将物品放回槽位。
+
+撤回本人背包的单槽编辑只还原该槽和鼠标上拿着的物品，不改变其他槽位、位置、模式或分数。原槽内容或手上的物品已变、已重连、旧记录缺少核对信息时，不能撤回这次编辑。
+
 #### 仅客户端命令
 
 | 命令 | 作用 |
@@ -391,7 +401,7 @@
 | `config/gazeguidance.json` | 视线诱导：能量上限 + 7 阶段的消耗、恢复、半径、标记上限 <!-- `config/floating.json` 原用于漂浮能量和飞行速度 --> |
 | `config/gravity.json` | 重力：施加时长、伤害换算、表面移动消耗 + 8 组 7 阶段数值 |
 | `config/through.json` | 穿墙：7 阶段的速度倍率与消失延迟（负值表示禁止） |
-| `config/secret.json` | 隐秘／窃密 7 阶段的生效范围与概率 |
+| `config/secret.json` | 窃密 7 阶段的范围与概率。两端需升级至 1.0.43，服务端权限不足 2 级时只读，获得权限后可点「重新读取窃密配置」。以服务端写盘回执为准，失败可保留草稿重试。其他管理员先保存时，需核对合并后的内容再提交。文件损坏时请修复后重开设置。保存后若 `mindreading` 不可用或部分阶段同步失败，会单独提示 |
 | `config/plant_magic.json` | 植物魔法：7 阶段的叶片速度、覆盖角、冷却 |
 | `config/paint.json` | 绘画：画笔消耗倍率、油漆桶装填次数 |
 | `config/dissolve.json` | 消散：速度与像素粒子寿命（其余参数硬编码） |
@@ -452,7 +462,7 @@
 4. **`en_us.json` 缺少 39 个键**（含全部 `sound.monvhua.*`、`command.monvhua.commandpanel.*` 与部分物品／方块名），
    英文环境会显示原始键名；另有 12 个骨架部件键只有英文。请以 `zh_cn.json` 为准。
 5. **物品没有配方**，只能从创造模式物品栏获取。
-6. **部分代码已停用**：`/placemannequin`（未注册）、画纸的贴回／保存逻辑（注释写明 temporarily disable）、
+6. **部分代码已停用**：`/placemannequin`（未注册）、画纸的贴回逻辑（与画板成画不同）、
    `ThroughItem` 的隐身／失明／黑暗药水效果（三处均被注释，实际只做相位免碰撞）、`EyeAnimationHelper` 整文件、
    `StageConfigScreen` 整文件、`BackTextureRenderer`／`OrbitRenderer` 的调用，以及 `mirror_display.json`。
 7. **4 个网络包永不注册**，`ModPackets` 是零引用的死类；`ExampleMixin`／`ExampleClientMixin` 模板仍在配置中启用。
