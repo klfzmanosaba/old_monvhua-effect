@@ -30,7 +30,6 @@ import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtOps;
-import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
@@ -61,6 +60,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 public class BodyPartManager {
+	private static final List<String> PART_TYPES = List.of("head", "torso", "left_arm", "right_arm", "left_leg", "right_leg");
+
 	// 死亡掉落肢体时每个肢体的四元数旋转
 	private static final Quaternionf[] PART_ROTATIONS = {
 		new Quaternionf(0.6087613f, 0.0f, 0.0f, 0.79335344f),
@@ -80,7 +81,8 @@ public class BodyPartManager {
 		));
 	}
 
-	public static final Map<UUID, NonNullList<ItemStack>> BODY_PART_DISPLAY_INVENTORIES = new ConcurrentHashMap<>();
+	// Server-thread inventories belong to the live display, never to a saved UUID.
+	public static final Map<ItemDisplay, NonNullList<ItemStack>> BODY_PART_DISPLAY_INVENTORIES = new IdentityHashMap<>();
 	public static final Set<Item> BODY_PART_DISPLAY_ITEMS = Set.of(
 		Assembly_ModItems.HEAD_ITEM, Assembly_ModItems.TORSO_ITEM,
 		Assembly_ModItems.LEFT_ARM_ITEM, Assembly_ModItems.RIGHT_ARM_ITEM,
@@ -166,7 +168,8 @@ public class BodyPartManager {
 						for (int j = 0; j < 9; j++) {
 							hotbarInv.set(j, player.getInventory().getItem(j));
 						}
-						BODY_PART_DISPLAY_INVENTORIES.putIfAbsent(display.getUUID(), hotbarInv);
+						BODY_PART_DISPLAY_INVENTORIES.put(display, hotbarInv);
+						Forensics.persistInventory(display);
 					}
 				}
 			}
@@ -213,65 +216,21 @@ public class BodyPartManager {
                 return InteractionResult.SUCCESS;
             }
 
-			/*
-			 * 暂停潜行右键直接拾取尸体/肢体的旧入口。
-			 * 尸体的移动现在只应通过遗体轮盘或明确的搬运网络入口完成；
-			 * 保留这段实现注释，便于后续需要兼容旧存档拾取时恢复，而不会
-			 * 让普通潜行右键绕过搬运、血迹和载体校验。
-			 */
-			/*
-			if (player.isSneaking()) {
-				if (targetDisplay instanceof ItemDisplayEntity display) {
-					ItemStack stack = display.getItemStack().copy();
-					if (!Forensics.valid((ServerWorld) world, stack, display.getUuid().toString())) return ActionResult.FAIL;
-					if (com.kuilunfuzhe.monvhua.features.forensics.CorpsePoseRecord.present(stack)) {
-						player.sendMessage(Text.literal("物理姿态尸体暂不支持物品拾取，请使用搬运"), true);
-						return ActionResult.FAIL;
-					}
-					if (Forensics.hasBinding(stack) && ForensicConfig.current.enabled && ForensicConfig.current.transfer.enabled
-							&& ForensicConfig.current.transfer.carryEnabled && !ForensicConfig.current.transfer.allowEvidenceItemPickup
-							&& !player.hasPermissionLevel(2)) {
-						player.sendMessage(Text.literal("请空出双手，通过遗体轮盘抱起遗体"), true);
-						return ActionResult.FAIL;
-					}
-					if (Forensics.hasBinding(stack)) Forensics.transition((ServerWorld) world, stack, "item");
-					DefaultedList<ItemStack> inv = BODY_PART_DISPLAY_INVENTORIES.get(displayUuid);
-					if (inv != null) {
-						NbtList itemsList = new NbtList();
-						for (ItemStack s : inv) {
-							NbtCompound tag = new NbtCompound();
-							if (!s.isEmpty()) tag = (NbtCompound) ItemStack.CODEC.encodeStart(world.getRegistryManager().getOps(NbtOps.INSTANCE), s).result().orElse(new NbtCompound());
-							itemsList.add(tag);
-						}
-						NbtComponent existing = stack.get(DataComponentTypes.CUSTOM_DATA);
-						NbtCompound comp = existing != null ? existing.copyNbt() : new NbtCompound();
-						comp.put("body_part_inv_items", itemsList);
-						stack.set(DataComponentTypes.CUSTOM_DATA, NbtComponent.of(comp));
-					}
-					if (!player.getInventory().insertStack(stack)) {
-						net.minecraft.entity.ItemEntity drop = new net.minecraft.entity.ItemEntity(world, display.getX(), display.getY(), display.getZ(), stack);
-						world.spawnEntity(drop);
-					}
-					BODY_PART_DISPLAY_INVENTORIES.remove(displayUuid);
-					INTERACTION_TO_DISPLAY.remove(interaction.getUuid());
-					DISPLAY_TO_INTERACTION.remove(displayUuid);
-					display.remove(Entity.RemovalReason.DISCARDED);
-				}
-				interaction.remove(Entity.RemovalReason.DISCARDED);
-				return ActionResult.SUCCESS;
-			}
-			*/
+			// Keep legacy sneak pickup disabled: moving a corpse must use the wheel or carry request.
 
 			// 物品在手时由画笔/橡皮等专用交互处理；尸体背包只接受双手空闲的普通右键。
 			if (!player.getMainHandItem().isEmpty() || !player.getOffhandItem().isEmpty()) return InteractionResult.PASS;
-			NonNullList<ItemStack> inv = BODY_PART_DISPLAY_INVENTORIES.get(displayUuid);
+			if (!(targetDisplay instanceof ItemDisplay body) || body.isRemoved()) {
+				return InteractionResult.PASS;
+			}
+			NonNullList<ItemStack> inv = BODY_PART_DISPLAY_INVENTORIES.computeIfAbsent(body, display ->
+					BodyPartBackpack.read(display.getItemStack().getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag(),
+							world.registryAccess().createSerializationContext(NbtOps.INSTANCE)));
 			if (inv == null) {
 				player.displayClientMessage(Component.literal("§c这个部位无法存放物品"), true);
 				return InteractionResult.PASS;
 			}
-			Component displayName = targetDisplay instanceof ItemDisplay ide
-				? ide.getItemStack().getHoverName()
-				: Component.literal("§c躯体背包");
+			Component displayName = body.getItemStack().getHoverName();
 			player.openMenu(new MenuProvider() {
 				@Override
 				public Component getDisplayName() {
@@ -285,7 +244,22 @@ public class BodyPartManager {
 							return inv;
 						}
 						@Override
-						public void setChanged() { if (targetDisplay instanceof ItemDisplay body) Forensics.persistInventory(body); }
+						public void setChanged() {
+							if (body.level() == world && BODY_PART_DISPLAY_INVENTORIES.get(body) == inv) {
+								Forensics.persistInventory(body);
+							}
+						}
+
+						@Override
+						public void stopOpen(Player viewer) {
+							setChanged();
+						}
+
+						@Override
+						public boolean stillValid(Player viewer) {
+							return viewer.level() == world && body.level() == world && !body.isRemoved()
+									&& BODY_PART_DISPLAY_INVENTORIES.get(body) == inv;
+						}
 					});
 				}
 			});
@@ -311,26 +285,15 @@ public class BodyPartManager {
 			if (display != null) {
 				ItemStack placeStack = stack.copy();
 				placeStack.setCount(1);
-				CustomData customData = placeStack.get(DataComponents.CUSTOM_DATA);
-				if (customData != null) {
-					CompoundTag root = customData.copyTag();
-					Tag invElem = root.get("body_part_inv_items");
-					if (invElem instanceof ListTag itemsList) {
-						NonNullList<ItemStack> savedInv = NonNullList.withSize(9, ItemStack.EMPTY);
-						for (int i = 0; i < Math.min(itemsList.size(), 9); i++) {
-							CompoundTag tag = itemsList.getCompound(i).orElse(new CompoundTag());
-							if (!tag.isEmpty()) {
-								savedInv.set(i, ItemStack.CODEC.parse(world.registryAccess().createSerializationContext(NbtOps.INSTANCE), tag).result().orElse(ItemStack.EMPTY));
-							}
-						}
-						BODY_PART_DISPLAY_INVENTORIES.put(display.getUUID(), savedInv);
-						root.remove("body_part_inv_items");
-						placeStack.set(DataComponents.CUSTOM_DATA, CustomData.of(root));
-					}
+				if (!restorePlacedBackpack(display, placeStack, player)) {
+					return InteractionResult.FAIL;
 				}
 				display.setItemStack(placeStack);
 				display.setPos(placePos.getX() + 0.5, placePos.getY() + 0.3, placePos.getZ() + 0.5);
-				if (!world.addFreshEntity(display)) { BODY_PART_DISPLAY_INVENTORIES.remove(display.getUUID()); return InteractionResult.FAIL; }
+				if (!world.addFreshEntity(display)) {
+					BODY_PART_DISPLAY_INVENTORIES.remove(display);
+					return InteractionResult.FAIL;
+				}
 				Interaction interaction = new Interaction(EntityType.INTERACTION, world);
 				interaction.setPos(display.position());
 				interaction.setWidth(0.75f);
@@ -367,26 +330,15 @@ public class BodyPartManager {
 			if (display != null) {
 				ItemStack placeStack = stack.copy();
 				placeStack.setCount(1);
-				CustomData customData = placeStack.get(DataComponents.CUSTOM_DATA);
-				if (customData != null) {
-					CompoundTag root = customData.copyTag();
-					Tag invElem = root.get("body_part_inv_items");
-					if (invElem instanceof ListTag itemsList) {
-						NonNullList<ItemStack> savedInv = NonNullList.withSize(9, ItemStack.EMPTY);
-						for (int i = 0; i < Math.min(itemsList.size(), 9); i++) {
-							CompoundTag tag = itemsList.getCompound(i).orElse(new CompoundTag());
-							if (!tag.isEmpty()) {
-								savedInv.set(i, ItemStack.CODEC.parse(world.registryAccess().createSerializationContext(NbtOps.INSTANCE), tag).result().orElse(ItemStack.EMPTY));
-							}
-						}
-						BODY_PART_DISPLAY_INVENTORIES.put(display.getUUID(), savedInv);
-						root.remove("body_part_inv_items");
-						placeStack.set(DataComponents.CUSTOM_DATA, CustomData.of(root));
-					}
+				if (!restorePlacedBackpack(display, placeStack, player)) {
+					return InteractionResult.FAIL;
 				}
 				display.setItemStack(placeStack);
 				display.setPos(placePos.getX() + 0.5, placePos.getY(), placePos.getZ() + 0.5);
-				if (!world.addFreshEntity(display)) { BODY_PART_DISPLAY_INVENTORIES.remove(display.getUUID()); return InteractionResult.FAIL; }
+				if (!world.addFreshEntity(display)) {
+					BODY_PART_DISPLAY_INVENTORIES.remove(display);
+					return InteractionResult.FAIL;
+				}
 				Interaction interaction = new Interaction(EntityType.INTERACTION, world);
 				interaction.setPos(display.position());
 				interaction.setWidth(0.75f);
@@ -459,39 +411,40 @@ public class BodyPartManager {
         if(com.kuilunfuzhe.monvhua.features.forensics.CorpsePoseRecord.present(stack)) {
             player.displayClientMessage(Component.literal("物理姿态物品暂不支持旧放置流程"),true);return;
         }
-		if (!Forensics.valid((ServerLevel) world, stack, "item")) return;
-		ResolvableProfile profile = stack.get(DataComponents.PROFILE);
-		String localSkin = null;
-		NonNullList<ItemStack> savedInv = null;
-
-		CustomData customData = stack.get(DataComponents.CUSTOM_DATA);
-		if (customData != null) {
-			CompoundTag root = customData.copyTag();
-			if (root.contains("local_skin")) {
-				localSkin = root.getString("local_skin").orElse(null);
-			}
-			Tag invElem = root.get("body_part_inv_items");
-			if (invElem instanceof ListTag itemsList) {
-				savedInv = NonNullList.withSize(9, ItemStack.EMPTY);
-				for (int i = 0; i < Math.min(itemsList.size(), 9); i++) {
-					CompoundTag tag = itemsList.getCompound(i).orElse(new CompoundTag());
-					if (!tag.isEmpty()) {
-						savedInv.set(i, ItemStack.CODEC.parse(world.registryAccess().createSerializationContext(NbtOps.INSTANCE), tag).result().orElse(ItemStack.EMPTY));
-					}
-				}
+		if (!Forensics.valid((ServerLevel) world, stack, "item")) {
+			return;
+		}
+		CompoundTag data = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+		NonNullList<ItemStack> savedInv = BodyPartBackpack.read(data, world.registryAccess().createSerializationContext(NbtOps.INSTANCE));
+		if (savedInv == null && data.contains(BodyPartBackpack.KEY)) {
+			player.displayClientMessage(Component.literal("§c无法读取躯体背包，已取消放置"), true);
+			return;
+		}
+		boolean bound = Forensics.hasBinding(stack);
+		ItemStack visual = createLegacyCombinedStack("ema", null);
+		if (!bound) {
+			BodyPartAppearance.copyForPlacement(visual, stack, data);
+			if (savedInv != null) {
+				CustomData.update(DataComponents.CUSTOM_DATA, visual, root -> root.put(BodyPartBackpack.KEY, data.get(BodyPartBackpack.KEY)));
 			}
 		}
 
-		ItemDisplay placed = createCombinedDisplayWithResult((ServerLevel) world, Vec3.atLowerCornerOf(pos).add(0.5, 0.2, 0.5),
-			localSkin != null ? localSkin : "ema", savedInv, profile);
-		if (placed == null) return;
-		if (Forensics.hasBinding(stack)) {
-			ItemStack visual = stack.copy();
-			visual.setCount(1);
-			placed.setItemStack(visual); Forensics.claim(placed);
+		ItemDisplay placed = spawnCombinedDisplay((ServerLevel) world, Vec3.atLowerCornerOf(pos).add(0.5, 0.2, 0.5),
+				null, visual, true, true);
+		if (placed == null) {
+			return;
+		}
+		if (bound) {
+			ItemStack carried = stack.copy();
+			carried.setCount(1);
+			placed.setItemStack(carried);
+			Forensics.claim(placed);
+			if (savedInv != null) {
+				BODY_PART_DISPLAY_INVENTORIES.put(placed, savedInv);
+			}
 		}
 
-		if (!player.isCreative() || Forensics.hasBinding(stack)) {
+		if (!player.isCreative() || bound) {
 			stack.shrink(1);
 			if (stack.isEmpty()) {
 				player.getInventory().removeItem(stack);
@@ -517,10 +470,9 @@ public class BodyPartManager {
 			}
 		}
 
-		Set<String> required = Set.of("head", "torso", "left_arm", "right_arm", "left_leg", "right_leg");
-		if (!foundParts.keySet().containsAll(required)) {
+		if (!foundParts.keySet().containsAll(PART_TYPES)) {
 			player.displayClientMessage(Component.literal("§c未集齐所有肢体，缺少: " +
-				required.stream().filter(p -> !foundParts.containsKey(p)).collect(Collectors.joining(", "))), false);
+				PART_TYPES.stream().filter(p -> !foundParts.containsKey(p)).collect(Collectors.joining(", "))), false);
 			return 0;
 		}
 
@@ -537,38 +489,66 @@ public class BodyPartManager {
             }
         }
 		ItemDisplay torsoDisplay = foundParts.get("torso");
-		Vec3 mergePos = torsoDisplay.position();
-
-		String skinName = "ema";
-		ItemStack torsoStack = torsoDisplay.getItemStack();
-		CustomData td = torsoStack.get(DataComponents.CUSTOM_DATA);
-		if (td != null && td.copyTag().contains("local_skin")) {
-			skinName = td.copyTag().getString("local_skin").orElse("ema");
-		}
-		NonNullList<ItemStack> torsoInv = BODY_PART_DISPLAY_INVENTORIES.get(torsoDisplay.getUUID());
-		if (torsoInv == null) torsoInv = NonNullList.withSize(9, ItemStack.EMPTY);
-		ResolvableProfile profile = torsoStack.get(DataComponents.PROFILE);
-
-		ItemDisplay merged = createCombinedDisplayWithResult(world, mergePos, skinName, torsoInv, profile);
-		if (merged == null) return 0;
-		for (ItemDisplay display : foundParts.values()) {
-			if (Forensics.hasBinding(display.getItemStack())) Forensics.retire(world, display.getItemStack());
-			UUID displayUuid = display.getUUID();
-			UUID interactionUuid = DISPLAY_TO_INTERACTION.get(displayUuid);
-			if (interactionUuid != null) {
-				Entity interaction = world.getEntity(interactionUuid);
-				if (interaction != null) interaction.remove(Entity.RemovalReason.DISCARDED);
-				INTERACTION_TO_DISPLAY.remove(interactionUuid);
-				DISPLAY_TO_INTERACTION.remove(displayUuid);
+		var ops = world.registryAccess().createSerializationContext(NbtOps.INSTANCE);
+		CompoundTag appearances = new CompoundTag();
+		for (String part : PART_TYPES) {
+			ItemDisplay display = foundParts.get(part);
+			ItemStack stack = display.getItemStack();
+			if (display != torsoDisplay && !BodyPartBackpack.canDiscard(
+					stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY), BODY_PART_DISPLAY_INVENTORIES.get(display))) {
+				player.displayClientMessage(Component.literal("§c非躯干部位的背包有物品或无法读取，已取消合并"), true);
+				return 0;
 			}
-			BODY_PART_DISPLAY_INVENTORIES.remove(displayUuid);
-			display.remove(Entity.RemovalReason.DISCARDED);
+			if (!BodyPartAppearance.capture(appearances, part, stack, ops)) {
+				player.displayClientMessage(Component.literal("§c无法保存肢体外观"), true);
+				return 0;
+			}
 		}
 
-        if (merged != null && !evidenceId.isEmpty()) {
-            CompoundTag binding = new CompoundTag(); binding.putString("id", evidenceId); binding.putString("part", "all");
-            ItemStack visual = merged.getItemStack().copy(); Forensics.copyWoundVisuals(torsoStack, visual); Forensics.setBinding(visual, binding); merged.setItemStack(visual); Forensics.claim(merged);
-        }
+		var torsoData = torsoDisplay.getItemStack().getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+		var torsoInv = BodyPartBackpack.read(torsoData, ops);
+		if (torsoInv == null && torsoData.contains(BodyPartBackpack.KEY)) {
+			player.displayClientMessage(Component.literal("§c无法读取躯干背包，已取消合并"), true);
+			return 0;
+		}
+		for (ItemDisplay display : foundParts.values()) {
+			closeBackpack(display);
+		}
+		var liveTorsoInv = BODY_PART_DISPLAY_INVENTORIES.get(torsoDisplay);
+		if (liveTorsoInv != null) {
+			torsoInv = liveTorsoInv;
+		} else if (torsoInv == null) {
+			torsoInv = NonNullList.withSize(9, ItemStack.EMPTY);
+		}
+		ItemStack torsoStack = torsoDisplay.getItemStack();
+		ItemStack visual = createLegacyCombinedStack("ema", null);
+		BodyPartAppearance.combine(visual, torsoStack, appearances);
+		if (!BodyPartBackpack.write(visual, torsoInv, ops)) {
+			player.displayClientMessage(Component.literal("§c无法保存躯干背包"), true);
+			return 0;
+		}
+
+		ItemDisplay merged = spawnCombinedDisplay(world, torsoDisplay.position(), null, visual, true, true);
+		if (merged == null) {
+			return 0;
+		}
+		for (ItemDisplay display : foundParts.values()) {
+			if (!evidenceId.isEmpty()) {
+				Forensics.retire(world, display.getItemStack());
+			}
+			Forensics.discardPair(world, display);
+		}
+
+		if (!evidenceId.isEmpty()) {
+			CompoundTag binding = new CompoundTag();
+			binding.putString("id", evidenceId);
+			binding.putString("part", "all");
+			ItemStack boundVisual = visual.copy();
+			Forensics.copyWoundVisuals(torsoStack, boundVisual);
+			Forensics.setBinding(boundVisual, binding);
+			merged.setItemStack(boundVisual);
+			Forensics.claim(merged);
+		}
 		player.displayClientMessage(Component.literal("§a成功合并肢体！"), false);
 		return 1;
 	}
@@ -578,11 +558,7 @@ public class BodyPartManager {
 		AABB box = new AABB(player.blockPosition()).inflate(3);
 		int count = 0;
 
-		for (ItemDisplay display : world.getEntitiesOfClass(ItemDisplay.class, box, e -> {
-			ItemStack s = e.getItemStack();
-			ResourceLocation model = s.get(DataComponents.ITEM_MODEL);
-			return model != null && model.equals(ResourceLocation.fromNamespaceAndPath("monvhua", "combined_body"));
-		})) {
+		for (ItemDisplay display : world.getEntitiesOfClass(ItemDisplay.class, box, e -> isCombinedBodyItem(e.getItemStack()))) {
 			Vec3 pos = display.position();
 			ItemStack combinedStack = display.getItemStack();
 			if ((com.kuilunfuzhe.monvhua.features.forensics.CorpsePoseRecord.present(display.getItemStack()) || com.kuilunfuzhe.monvhua.features.forensics.physics.CorpsePhysicsCoordinator.pending(display))) {
@@ -591,29 +567,15 @@ public class BodyPartManager {
             if (CorpseCarryService.isCarried(display)) continue;
 			if (!Forensics.valid(world, combinedStack, display.getUUID().toString())) continue;
 			CompoundTag evidence = Forensics.binding(combinedStack);
-			ResolvableProfile profile = combinedStack.get(DataComponents.PROFILE);
-			String localSkin = null;
-			NonNullList<ItemStack> savedInv = null;
-
-			CustomData customData = combinedStack.get(DataComponents.CUSTOM_DATA);
-			if (customData != null) {
-				CompoundTag root = customData.copyTag();
-				if (root.contains("local_skin")) {
-					localSkin = root.getString("local_skin").orElse(null);
-				}
-				Tag invElem = root.get("body_part_inv_items");
-				if (invElem instanceof ListTag itemsList) {
-					savedInv = NonNullList.withSize(9, ItemStack.EMPTY);
-					for (int i = 0; i < Math.min(itemsList.size(), 9); i++) {
-						CompoundTag tag = itemsList.getCompound(i).orElse(new CompoundTag());
-						if (!tag.isEmpty()) {
-							savedInv.set(i, ItemStack.CODEC.parse(world.registryAccess().createSerializationContext(NbtOps.INSTANCE), tag).result().orElse(ItemStack.EMPTY));
-						}
-					}
-				}
+			boolean bound = !evidence.getStringOr("id", "").isEmpty();
+			CompoundTag combinedData = combinedStack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+			var ops = world.registryAccess().createSerializationContext(NbtOps.INSTANCE);
+			var torsoInv = BodyPartBackpack.readForSplit(combinedData, BODY_PART_DISPLAY_INVENTORIES.get(display), ops);
+			if (torsoInv == null) {
+				player.displayClientMessage(Component.literal("§c无法读取躯体背包，已取消拆分"), true);
+				continue;
 			}
-			NonNullList<ItemStack> mapInv = BODY_PART_DISPLAY_INVENTORIES.get(display.getUUID());
-			if (mapInv != null) savedInv = mapInv;
+			closeBackpack(display);
 
 			List<ItemDisplay> stagedParts = new ArrayList<>();
 
@@ -627,64 +589,93 @@ public class BodyPartManager {
 			double[] offsetsY = new double[]{0.2, 0, -0.24, -0.24, -0.2, -0.2};
 			double[] offsetsZ = new double[]{0.7, 0, -0.05, -0.1, -1.1, -1.1};
 
-			for (int i = 0; i < 6; i++) {
+			for (int i = 0; i < partItems.length; i++) {
 				ItemStack stack = new ItemStack(partItems[i]);
-				if (localSkin != null) {
-					CompoundTag nbt = new CompoundTag();
-					nbt.putString("local_skin", localSkin);
-					stack.set(DataComponents.CUSTOM_DATA, CustomData.of(nbt));
-				} else if (profile != null) {
-					stack.set(DataComponents.PROFILE, profile);
+				String part = PART_TYPES.get(i);
+				String chineseName = chineseNames[i];
+				if (!BodyPartAppearance.restore(stack, combinedStack, combinedData, part,
+						() -> Component.literal("§6§k13§4" + player.getName().getString() + "§r§6§k13§r的" + chineseName), ops)) {
+					player.displayClientMessage(Component.literal("§c无法读取原肢体外观"), true);
+					break;
 				}
-				Component displayName = Component.literal("§6§k13§4" + player.getName().getString() + "§r§6§k13§r的" + chineseNames[i]);
-				stack.set(DataComponents.CUSTOM_NAME, displayName);
+				if ("torso".equals(part) && !BodyPartBackpack.write(stack, torsoInv, ops)) {
+					player.displayClientMessage(Component.literal("§c无法保存躯干背包"), true);
+					break;
+				}
 
 				ItemDisplay partDisplay = EntityType.ITEM_DISPLAY.create(world, EntitySpawnReason.TRIGGERED);
 				if (partDisplay != null) {
-					if (!evidence.getStringOr("id", "").isEmpty()) {
-                        CompoundTag partBinding = evidence.copy();
-                        partBinding.putString("part", new String[]{"head", "torso", "left_arm", "right_arm", "left_leg", "right_leg"}[i]);
-                        Forensics.setBinding(stack, partBinding);
-                        Forensics.copyWoundVisuals(combinedStack, stack);
-                    }
-                    partDisplay.setItemStack(stack);
+					if (bound) {
+						CompoundTag partBinding = evidence.copy();
+						partBinding.putString("part", part);
+						Forensics.setBinding(stack, partBinding);
+						Forensics.copyWoundVisuals(combinedStack, stack);
+					}
+					partDisplay.setItemStack(stack);
 					setLeftRotation(partDisplay, PART_ROTATIONS[i]);
 					partDisplay.setPos(pos.x + offsetsX[i], pos.y + offsetsY[i], pos.z + offsetsZ[i]);
-					if (!world.addFreshEntity(partDisplay)) continue;
+					if (!world.addFreshEntity(partDisplay)) {
+						continue;
+					}
 					stagedParts.add(partDisplay);
 
 					Interaction interaction = new Interaction(EntityType.INTERACTION, world);
 					interaction.setPos(partDisplay.position());
 					interaction.setWidth(0.75f);
 					interaction.setHeight(0.75f);
-					if (!world.addFreshEntity(interaction)) { stagedParts.remove(partDisplay); partDisplay.discard(); continue; }
+					if (!world.addFreshEntity(interaction)) {
+						stagedParts.remove(partDisplay);
+						partDisplay.discard();
+						continue;
+					}
 					INTERACTION_TO_DISPLAY.put(interaction.getUUID(), partDisplay.getUUID());
 					DISPLAY_TO_INTERACTION.put(partDisplay.getUUID(), interaction.getUUID());
 					Forensics.link(partDisplay, interaction);
-					if (i == 1 && savedInv != null) {
-						BODY_PART_DISPLAY_INVENTORIES.put(partDisplay.getUUID(), savedInv);
-					}
 				}
 			}
-            if (stagedParts.size() != 6) {
-                for (ItemDisplay staged : stagedParts) Forensics.discardPair(world, staged);
-                continue;
-            }
-            if (Forensics.hasBinding(combinedStack)) Forensics.retire(world, combinedStack);
-            for (ItemDisplay staged : stagedParts) Forensics.claim(staged);
-			UUID interactionUuid = DISPLAY_TO_INTERACTION.get(display.getUUID());
-			if (interactionUuid != null) {
-				Entity interaction = world.getEntity(interactionUuid);
-				if (interaction != null) interaction.remove(Entity.RemovalReason.DISCARDED);
-				INTERACTION_TO_DISPLAY.remove(interactionUuid);
-				DISPLAY_TO_INTERACTION.remove(display.getUUID());
+			if (stagedParts.size() != partItems.length) {
+				for (ItemDisplay staged : stagedParts) {
+					Forensics.discardPair(world, staged);
+				}
+				continue;
 			}
-			BODY_PART_DISPLAY_INVENTORIES.remove(display.getUUID());
-			display.remove(Entity.RemovalReason.DISCARDED);
+			if (bound) {
+				Forensics.retire(world, combinedStack);
+			}
+			for (ItemDisplay staged : stagedParts) {
+				Forensics.claim(staged);
+			}
+			Forensics.discardPair(world, display);
 
 			count++;
 		}
 		return count;
+	}
+
+	public static void closeBackpack(ItemDisplay display) {
+		var inventory = BODY_PART_DISPLAY_INVENTORIES.get(display);
+		if (inventory == null || !(display.level() instanceof ServerLevel world)) {
+			return;
+		}
+		for (ServerPlayer viewer : world.getServer().getPlayerList().getPlayers()) {
+			if (viewer.containerMenu instanceof BodyPartScreenHandler screen && screen.views(inventory)) {
+				viewer.closeContainer();
+			}
+		}
+	}
+
+	private static boolean restorePlacedBackpack(ItemDisplay display, ItemStack stack, Player player) {
+		var data = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY);
+		if (!data.contains(BodyPartBackpack.KEY)) {
+			return true;
+		}
+		var saved = BodyPartBackpack.read(data.copyTag(), player.registryAccess().createSerializationContext(NbtOps.INSTANCE));
+		if (saved == null) {
+			player.displayClientMessage(Component.literal("§c无法读取肢体背包，已取消放置"), true);
+			return false;
+		}
+		BODY_PART_DISPLAY_INVENTORIES.put(display, saved);
+		return true;
 	}
 
 	public static int clearNearbyBackpackInteractions(ServerPlayer player, double radius) {
@@ -698,18 +689,22 @@ public class BodyPartManager {
 			if (displayUuid == null) {
 				continue;
 			}
-			if (world.getEntity(displayUuid) instanceof ItemDisplay body && Forensics.hasBinding(body.getItemStack())) continue;
-			boolean hasBackpack = BODY_PART_DISPLAY_INVENTORIES.containsKey(displayUuid);
-			boolean missingDisplay = world.getEntity(displayUuid) == null;
+			Entity display = world.getEntity(displayUuid);
+			if (display instanceof ItemDisplay body && Forensics.hasBinding(body.getItemStack())) {
+				continue;
+			}
+			boolean hasBackpack = display instanceof ItemDisplay body && (BODY_PART_DISPLAY_INVENTORIES.containsKey(body)
+					|| body.getItemStack().getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).contains(BodyPartBackpack.KEY));
+			boolean missingDisplay = display == null;
 			if (!hasBackpack && !missingDisplay) {
 				continue;
 			}
 
+			if (display instanceof ItemDisplay body) {
+				closeBackpack(body);
+			}
 			INTERACTION_TO_DISPLAY.remove(interactionUuid);
 			DISPLAY_TO_INTERACTION.remove(displayUuid);
-			if (missingDisplay) {
-				BODY_PART_DISPLAY_INVENTORIES.remove(displayUuid);
-			}
 			interaction.remove(Entity.RemovalReason.DISCARDED);
 			removed++;
 		}
@@ -773,9 +768,12 @@ public class BodyPartManager {
         createCombinedDisplayWithResult(world, pos, skinName, torsoInv, profile);
     }
 
-    private static ItemDisplay createCombinedDisplayWithResult(ServerLevel world, Vec3 pos, String skinName, NonNullList<ItemStack> torsoInv, ResolvableProfile profile) {
-		return createCombinedDisplay(world, pos, skinName, torsoInv, profile, false, null, null, true,
-				0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, true);
+	private static ItemDisplay createCombinedDisplayWithResult(ServerLevel world, Vec3 pos, String skinName, NonNullList<ItemStack> torsoInv, ResolvableProfile profile) {
+		return spawnCombinedDisplay(world, pos, torsoInv, createLegacyCombinedStack(skinName, profile), true, true);
+	}
+
+	private static ItemStack createLegacyCombinedStack(String skinName, ResolvableProfile profile) {
+		return createCombinedStack(skinName, profile, false, null, null, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, null);
 	}
 
 	public static void createPosedCombinedDisplay(ServerPlayer player, String skinName, boolean slim, float[] poseValues) {
@@ -952,6 +950,15 @@ public class BodyPartManager {
 			boolean slim, float[] poseValues, float[] bendValues, boolean lyingDown,
 			float offsetX, float offsetY, float offsetZ, float rotationPitch, float rotationYaw, float rotationRoll, float modelScale,
 			boolean interactionEnabled, List<PlaceTrueSkeletalBodyC2SPacket.BonePose> trueSkeletalBones) {
+		ItemStack stack = createCombinedStack(skinName, profile, slim, poseValues, bendValues,
+				offsetX, offsetY, offsetZ, rotationPitch, rotationYaw, rotationRoll, modelScale, trueSkeletalBones);
+		return spawnCombinedDisplay(world, pos, torsoInv, stack, lyingDown, interactionEnabled);
+	}
+
+	private static ItemStack createCombinedStack(String skinName, ResolvableProfile profile,
+			boolean slim, float[] poseValues, float[] bendValues,
+			float offsetX, float offsetY, float offsetZ, float rotationPitch, float rotationYaw, float rotationRoll, float modelScale,
+			List<PlaceTrueSkeletalBodyC2SPacket.BonePose> trueSkeletalBones) {
 		ItemStack combinedStack = new ItemStack(Items.NETHERITE_SCRAP);
 		combinedStack.set(DataComponents.ITEM_MODEL, ResourceLocation.fromNamespaceAndPath("monvhua", "combined_body"));
 		if (profile != null) {
@@ -982,7 +989,11 @@ public class BodyPartManager {
 		}
 		combinedStack.set(DataComponents.CUSTOM_NAME, Component.literal("§6§k13§4躯体§r§6§k13§r"));
 		combinedStack.set(DataComponents.ENCHANTMENT_GLINT_OVERRIDE, true);
+		return combinedStack;
+	}
 
+	private static ItemDisplay spawnCombinedDisplay(ServerLevel world, Vec3 pos, NonNullList<ItemStack> torsoInv,
+			ItemStack combinedStack, boolean lyingDown, boolean interactionEnabled) {
 		ItemDisplay display = EntityType.ITEM_DISPLAY.create(world, EntitySpawnReason.TRIGGERED);
 		if (display != null) {
 			display.setItemStack(combinedStack);
@@ -990,19 +1001,25 @@ public class BodyPartManager {
 			if (lyingDown) {
 				setLeftRotation(display, new Quaternionf().rotateX((float) Math.toRadians(90)));
 			}
-			if (!world.addFreshEntity(display)) return null;
+			if (!world.addFreshEntity(display)) {
+				return null;
+			}
 
 			if (interactionEnabled) {
 				Interaction interaction = new Interaction(EntityType.INTERACTION, world);
 				interaction.setPos(pos.x, lyingDown ? pos.y - 0.3 : pos.y - 1.5, pos.z);
 				interaction.setWidth(0.9f);
 				interaction.setHeight(lyingDown ? 0.8f : 1.8f);
-				if (!world.addFreshEntity(interaction)) { display.discard(); return null; }
+				if (!world.addFreshEntity(interaction)) {
+					display.discard();
+					return null;
+				}
 				INTERACTION_TO_DISPLAY.put(interaction.getUUID(), display.getUUID());
 				DISPLAY_TO_INTERACTION.put(display.getUUID(), interaction.getUUID());
 				Forensics.link(display, interaction);
 				if (torsoInv != null) {
-					BODY_PART_DISPLAY_INVENTORIES.put(display.getUUID(), torsoInv);
+					BODY_PART_DISPLAY_INVENTORIES.put(display, torsoInv);
+					Forensics.persistInventory(display);
 				}
 			}
 		}

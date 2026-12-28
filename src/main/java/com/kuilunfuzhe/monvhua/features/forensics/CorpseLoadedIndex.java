@@ -26,8 +26,12 @@ public final class CorpseLoadedIndex {
         int linked=0, inventories=0;
         for (var display : loaded.values()) {
             dimensions.merge(display.level().dimension().location().toString(),1,Integer::sum);
-            if (BodyPartManager.DISPLAY_TO_INTERACTION.containsKey(display.getUUID())) linked++;
-            if (BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.containsKey(display.getUUID())) inventories++;
+            if (BodyPartManager.DISPLAY_TO_INTERACTION.containsKey(display.getUUID())) {
+                linked++;
+            }
+            if (BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.containsKey(display)) {
+                inventories++;
+            }
         }
         return "loaded="+loaded.size()+" linked="+linked+" inventories="+inventories+" dimensions="+dimensions;
     }

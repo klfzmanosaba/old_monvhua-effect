@@ -80,9 +80,7 @@ public final class CorpseCleanupCommands {
                 CorpseGrabController.releaseTarget(id);CorpseTransportController.releaseTarget(id);
                 CorpseCarryService.forgetForCleanup(display);
                 CorpsePhysicsCoordinator.cancel(display,"管理员清除遗体");CorpseHistoryController.remove(id);
-                for(var viewer:source.getServer().getPlayerList().getPlayers())
-                    if(viewer.containerMenu instanceof com.kuilunfuzhe.monvhua.screen.BodyPartScreenHandler screen
-                            &&screen.views(BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.get(id)))viewer.closeContainer();
+                BodyPartManager.closeBackpack(display);
                 // Retire only the current carrier. Leave dossier, observations and cards intact.
                 if(Forensics.hasBinding(display.getItemStack())&&Forensics.valid(world,display.getItemStack(),id.toString()))Forensics.retire(world,display.getItemStack());
                 Forensics.discardPair(world,display);CorpseLoadedIndex.unload(display);

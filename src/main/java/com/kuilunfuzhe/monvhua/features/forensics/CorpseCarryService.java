@@ -103,9 +103,7 @@ public final class CorpseCarryService {
                 != net.minecraft.world.phys.HitResult.Type.MISS) return "遗体被遮挡";
         // The ground anchor can be inside the visual body's floor clearance. Validate the raised destination instead.
         if (!safeTarget(world, player, display, desired(player))) return "当前位置没有足够空间搬起遗体";
-        for (ServerPlayer viewer : world.players())
-            if (viewer.containerMenu instanceof com.kuilunfuzhe.monvhua.screen.BodyPartScreenHandler screen
-                    && screen.views(BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.get(display.getUUID()))) viewer.closeContainer();
+        BodyPartManager.closeBackpack(display);
         var binding = Forensics.binding(display.getItemStack());
         Session session = new Session(player.getUUID(), display.getUUID(),
                 BodyPartManager.DISPLAY_TO_INTERACTION.get(display.getUUID()), binding.getStringOr("id", ""),

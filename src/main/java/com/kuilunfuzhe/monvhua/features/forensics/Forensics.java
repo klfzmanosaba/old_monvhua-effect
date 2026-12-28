@@ -1,6 +1,7 @@
 package com.kuilunfuzhe.monvhua.features.forensics;
 
 import com.kuilunfuzhe.monvhua.MonvhuaMod;
+import com.kuilunfuzhe.monvhua.features.block.body.BodyPartBackpack;
 import com.kuilunfuzhe.monvhua.features.block.body.BodyPartManager;
 import com.kuilunfuzhe.monvhua.features.forensics.network.ForensicPackets;
 import com.kuilunfuzhe.monvhua.features.forensics.blood.BloodTraceService;
@@ -8,7 +9,6 @@ import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.resource.ResourceManagerHelper;
 import net.minecraft.core.Direction;
-import net.minecraft.core.NonNullList;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.*;
@@ -57,7 +57,14 @@ public final class Forensics {
         });
         ServerEntityEvents.ENTITY_LOAD.register((entity, world) -> {
             if (entity instanceof ProjectileEvidence projectile) projectile.monvhua$getEvidence();
-            if (entity instanceof ItemDisplay display) { com.kuilunfuzhe.monvhua.features.forensics.physics.CorpseSeparationService.reconcile(display);if(!display.isRemoved()){restoreInventory(display); PostmortemWounds.sync(display); CorpseLoadedIndex.track(display);} }
+            if (entity instanceof ItemDisplay display) {
+                com.kuilunfuzhe.monvhua.features.forensics.physics.CorpseSeparationService.reconcile(display);
+                if (!display.isRemoved()) {
+                    restoreInventory(display);
+                    PostmortemWounds.sync(display);
+                    CorpseLoadedIndex.track(display);
+                }
+            }
             if (entity instanceof Interaction) {
                 for (String tag : entity.getTags()) if (tag.startsWith(LINK)) {
                     try {
@@ -71,7 +78,12 @@ public final class Forensics {
             }
         });
         ServerEntityEvents.ENTITY_UNLOAD.register((entity, world) -> {
-            if (entity instanceof ItemDisplay display) { persistInventory(display); CorpseLoadedIndex.unload(display); }
+            if (entity instanceof ItemDisplay display) {
+                BodyPartManager.closeBackpack(display);
+                persistInventory(display);
+                BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.remove(display);
+                CorpseLoadedIndex.unload(display);
+            }
         });
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents.END_SERVER_TICK.register(server -> {
             long started = CorpsePerformance.begin();
@@ -88,9 +100,18 @@ public final class Forensics {
             } finally { CorpsePerformance.end(CorpsePerformance.Metric.MAINTENANCE, started); }
         });
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
-            for (var display : CorpseLoadedIndex.snapshot()) if (display.level().getServer() == server) persistInventory(display);
+            for (var display : List.copyOf(BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.keySet())) {
+                if (display.level().getServer() == server) {
+                    BodyPartManager.closeBackpack(display);
+                    persistInventory(display);
+                }
+            }
         });
-        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPED.register(server -> { CorpseLoadedIndex.clear(); INVENTORY_WARNED.clear(); });
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPED.register(server -> {
+            BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.keySet().removeIf(display -> display.level().getServer() == server);
+            CorpseLoadedIndex.clear();
+            INVENTORY_WARNED.clear();
+        });
     }
 
     public static boolean enabled(ServerPlayer player) {
@@ -291,49 +312,79 @@ public final class Forensics {
         finally { CorpsePerformance.end(CorpsePerformance.Metric.INVENTORY, started); }
     }
     private static void persistInventoryContents(ItemDisplay display) {
-        var inventory = BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.get(display.getUUID());
-        if (inventory == null || !hasBinding(display.getItemStack())) return;
-        ListTag list = new ListTag();
-        var ops=display.level().registryAccess().createSerializationContext(NbtOps.INSTANCE);
-        ListTag previous=display.getItemStack().getOrDefault(DataComponents.CUSTOM_DATA,CustomData.EMPTY).copyTag().getListOrEmpty("body_part_inv_items");
-        if (CorpseInventoryCache.unchanged(display.getUUID(), inventory, previous)) { CorpsePerformance.count(CorpsePerformance.Counter.INVENTORY_CACHED); return; }
-        CorpsePerformance.count(CorpsePerformance.Counter.INVENTORY_ENCODED);
-        boolean complete = true;
-        for(int i=0;i<inventory.size();i++) {
-            ItemStack item=inventory.get(i);if(item.isEmpty()){list.add(new CompoundTag());continue;}
-            var encoded=ItemStack.CODEC.encodeStart(ops,item).result();
-            if(encoded.isPresent()&&encoded.get() instanceof CompoundTag n){list.add(n);continue;}
-            complete = false;
-            String key=display.getUUID()+"/"+i+"/"+item.getItem();
-            if(INVENTORY_WARNED.add(key))MonvhuaMod.LOGGER.warn("Skipping invalid corpse inventory item during save: display={}, slot={}, item={}",display.getUUID(),i,item.getItem());
-            list.add(i<previous.size()?previous.get(i).copy():new CompoundTag());
+        var inventory = BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.get(display);
+        if (inventory == null) {
+            return;
         }
-        ItemStack visual = display.getItemStack().copy();
-        CompoundTag root = visual.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
-        if (complete) CorpseInventoryCache.remember(display.getUUID(), inventory, list);
-        else CorpseInventoryCache.forget(display.getUUID()); // Retry failed codecs, never cache a partial fallback as success.
-        if (list.equals(root.get("body_part_inv_items"))) return;
-        root.put("body_part_inv_items", list); visual.set(DataComponents.CUSTOM_DATA, CustomData.of(root)); display.setItemStack(visual);
+        ItemStack stack = display.getItemStack();
+        CompoundTag root = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+        ListTag previous = root.getListOrEmpty(BodyPartBackpack.KEY);
+        UUID id = display.getUUID();
+        if (CorpseInventoryCache.unchanged(id, inventory, previous)) {
+            CorpsePerformance.count(CorpsePerformance.Counter.INVENTORY_CACHED);
+            return;
+        }
+        CorpsePerformance.count(CorpsePerformance.Counter.INVENTORY_ENCODED);
+        ListTag list = new ListTag();
+        var ops = display.level().registryAccess().createSerializationContext(NbtOps.INSTANCE);
+        boolean complete = true;
+        for (int i = 0; i < inventory.size(); i++) {
+            ItemStack item = inventory.get(i);
+            if (item.isEmpty()) {
+                list.add(new CompoundTag());
+                continue;
+            }
+            if (ItemStack.CODEC.encodeStart(ops, item).result().orElse(null) instanceof CompoundTag encoded) {
+                list.add(encoded);
+                continue;
+            }
+            String key = id + "/" + i + "/" + item.getItem();
+            if (INVENTORY_WARNED.add(key)) {
+                MonvhuaMod.LOGGER.warn("Unable to save corpse inventory item: display={}, slot={}, item={}", id, i, item.getItem());
+            }
+            CorpseInventoryCache.forget(id);
+            if (!hasBinding(stack)) {
+                return;
+            }
+            complete = false;
+            list.add(i < previous.size() ? previous.get(i).copy() : new CompoundTag());
+        }
+        if (complete) {
+            CorpseInventoryCache.remember(id, inventory, list);
+        }
+        if (list.equals(root.get(BodyPartBackpack.KEY))) {
+            return;
+        }
+        root.put(BodyPartBackpack.KEY, list);
+        ItemStack visual = stack.copy();
+        visual.set(DataComponents.CUSTOM_DATA, CustomData.of(root));
+        display.setItemStack(visual);
     }
     private static void restoreInventory(ItemDisplay display) {
-        if (!hasBinding(display.getItemStack())) return;
-        CompoundTag root = display.getItemStack().getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
-        if (!root.contains("body_part_inv_items")) return;
-        var inventory = NonNullList.withSize(9, ItemStack.EMPTY);
-        ListTag list = root.getListOrEmpty("body_part_inv_items");
-        for (int i = 0; i < Math.min(9, list.size()); i++) {
-            CompoundTag value = list.getCompound(i).orElseGet(CompoundTag::new);
-            if (!value.isEmpty()) inventory.set(i, ItemStack.CODEC.parse(display.level().registryAccess().createSerializationContext(NbtOps.INSTANCE), value).result().orElse(ItemStack.EMPTY));
+        var data = display.getItemStack().getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY);
+        if (!data.contains(BodyPartBackpack.KEY) || BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.containsKey(display)) {
+            return;
         }
-        BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.put(display.getUUID(), inventory);
+        var ops = display.level().registryAccess().createSerializationContext(NbtOps.INSTANCE);
+        var inventory = BodyPartBackpack.read(data.copyTag(), ops);
+        if (inventory != null) {
+            BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.put(display, inventory);
+        } else {
+            MonvhuaMod.LOGGER.warn("Leaving unreadable corpse backpack intact for display {}", display.getUUID());
+        }
     }
     public static void discardPair(ServerLevel world, ItemDisplay display) {
+        BodyPartManager.closeBackpack(display);
+        BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.remove(display);
         UUID interaction = BodyPartManager.DISPLAY_TO_INTERACTION.remove(display.getUUID());
         if (interaction != null) {
             BodyPartManager.INTERACTION_TO_DISPLAY.remove(interaction);
-            Entity entity = world.getEntity(interaction); if (entity != null) entity.discard();
+            Entity entity = world.getEntity(interaction);
+            if (entity != null) {
+                entity.discard();
+            }
         }
-        BodyPartManager.BODY_PART_DISPLAY_INVENTORIES.remove(display.getUUID()); display.discard();
+        display.discard();
     }
     public static boolean valid(ServerLevel world, ItemStack stack, String location) {
         CompoundTag b = binding(stack);

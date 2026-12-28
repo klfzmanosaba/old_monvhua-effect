@@ -113,6 +113,12 @@ public class BodyPartScreenHandler extends AbstractContainerMenu {
     }
 
     @Override
+    public void removed(Player player) {
+        super.removed(player);
+        inventory.stopOpen(player);
+    }
+
+    @Override
     public boolean stillValid(Player player) {
         return this.inventory.stillValid(player);
     }

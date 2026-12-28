@@ -110,9 +110,7 @@ public class ReplaceBodyPartCommand {
                 e -> BODY_PART_ITEMS.contains(e.getItemStack().getItem()));
 
         for (ItemDisplay display : entities) {
-            Item item = display.getItemStack().getItem();
-            ItemStack newStack = createStackWithLocalSkin(item, localSkin, slim);
-            display.setItemStack(newStack);
+            display.setItemStack(replaceSkin(display.getItemStack(), localSkin, null, slim));
         }
         return entities.size();
     }
@@ -131,42 +129,38 @@ public class ReplaceBodyPartCommand {
 
         ResolvableProfile profile = new ResolvableProfile(target.getGameProfile());
         for (ItemDisplay display : entities) {
-            Item item = display.getItemStack().getItem();
-            ItemStack newStack = createStackWithProfile(item, profile, slim);
-            display.setItemStack(newStack);
+            display.setItemStack(replaceSkin(display.getItemStack(), null, profile, slim));
         }
         return entities.size();
     }
 
-    /**
-     * 创建带有内置皮肤 NBT 数据的 ItemStack，通过 CUSTOM_DATA 组件存储 local_skin 和 arm_model。
-     */
-    private static ItemStack createStackWithLocalSkin(Item item, String skinName, boolean slim) {
-        ItemStack stack = new ItemStack(item);
-        CompoundTag nbt = new CompoundTag();
-        nbt.putString("local_skin", skinName);
-        if (slim) {
-            nbt.putString("arm_model", "slim");
+    static ItemStack replaceSkin(ItemStack original, String localSkin, ResolvableProfile profile, boolean slim) {
+        ItemStack stack = original.copy();
+        CompoundTag data = stack.getOrDefault(DataComponents.CUSTOM_DATA, CustomData.EMPTY).copyTag();
+        String name;
+        if (localSkin != null) {
+            data.putString("local_skin", localSkin);
+            stack.remove(DataComponents.PROFILE);
+            name = localSkin;
+        } else {
+            data.remove("local_skin");
+            stack.set(DataComponents.PROFILE, profile);
+            name = profile.gameProfile().getName();
         }
-        stack.set(DataComponents.CUSTOM_DATA, CustomData.of(nbt));
-        stack.set(DataComponents.CUSTOM_NAME, Component.literal("§6§k13§4" + skinName + "§r§6§k13§r的" + chineseName(item)));
-        return stack;
-    }
-
-    /**
-     * 创建带有 PROFILE 组件的 ItemStack，使其显示目标玩家的皮肤。
-     */
-    private static ItemStack createStackWithProfile(Item item, ResolvableProfile profile, boolean slim) {
-        ItemStack stack = new ItemStack(item);
-        stack.set(DataComponents.PROFILE, profile);
         if (slim) {
-            CompoundTag nbt = new CompoundTag();
-            nbt.putString("arm_model", "slim");
-            stack.set(DataComponents.CUSTOM_DATA, CustomData.of(nbt));
+            data.putString("arm_model", "slim");
+        } else {
+            data.remove("arm_model");
         }
-        String name = profile.gameProfile().getName();
+        if (data.isEmpty()) {
+            stack.remove(DataComponents.CUSTOM_DATA);
+        } else {
+            stack.set(DataComponents.CUSTOM_DATA, CustomData.of(data));
+        }
         if (name != null) {
-            stack.set(DataComponents.CUSTOM_NAME, Component.literal("§6§k13§4" + name + "§r§6§k13§r的" + chineseName(item)));
+            stack.set(DataComponents.CUSTOM_NAME, Component.literal("§6§k13§4" + name + "§r§6§k13§r的" + chineseName(stack.getItem())));
+        } else {
+            stack.remove(DataComponents.CUSTOM_NAME);
         }
         return stack;
     }
