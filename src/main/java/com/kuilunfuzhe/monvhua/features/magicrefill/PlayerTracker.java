@@ -17,6 +17,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 import net.minecraft.network.protocol.common.ServerboundCustomClickActionPacket;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.PlayerList;
 
 import com.kuilunfuzhe.monvhua.features.magicrefill.PhoneMessaging.Phone;
 
@@ -48,7 +49,7 @@ final class PlayerTracker {
     private final TreeMap<Long, LinkedHashSet<UUID>> fallback = new TreeMap<>();
     private final RefillMetrics metrics = new RefillMetrics();
     private long tick;
-    private UUID checking;
+    private ServerPlayer checking;
 
     PlayerTracker() {
         for (var phone : Phone.values()) {
@@ -77,6 +78,14 @@ final class PlayerTracker {
 
     void add(ServerPlayer player) {
         UUID id = player.getUUID();
+        var previous = online.get(id);
+        if (previous != null) {
+            if (previous.player == player) {
+                return;
+            }
+            // A Carpet replacement can join before the old connection's disconnect event.
+            forget(id, previous);
+        }
         var entry = new Online(player);
         online.put(id, entry);
         scheduleFallback(id, entry, tick + 1 + Math.floorMod(id.hashCode(), PERIOD));
@@ -84,11 +93,18 @@ final class PlayerTracker {
         changed(player);
     }
 
-    void remove(UUID id) {
-        var entry = online.remove(id);
-        if (entry == null) {
-            return;
+    boolean remove(ServerPlayer player) {
+        UUID id = player.getUUID();
+        var entry = online.get(id);
+        if (entry == null || entry.player != player) {
+            return false;
         }
+        forget(id, entry);
+        return true;
+    }
+
+    private void forget(UUID id, Online entry) {
+        online.remove(id);
         dirty.remove(id);
         wardens.remove(id);
         for (var phone : entry.phones) {
@@ -104,7 +120,7 @@ final class PlayerTracker {
     void changed(ServerPlayer player) {
         UUID id = player.getUUID();
         var entry = online.get(id);
-        if (entry != null && entry.player == player && !id.equals(checking)) {
+        if (entry != null && entry.player == player && checking != player) {
             dirty.putIfAbsent(id, tick);
             metrics.queueDepth(dirty.size());
         }
@@ -143,14 +159,17 @@ final class PlayerTracker {
         fallback.computeIfAbsent(due, key -> new LinkedHashSet<>()).add(id);
     }
 
-    void tick() {
+    void tick(PlayerList players) {
         long start = System.nanoTime();
         tick++;
         for (int count = Math.min(DIRTY_LIMIT, dirty.size()); count > 0; count--) {
             var pending = dirty.pollFirstEntry();
             UUID id = pending.getKey();
-            metrics.dirtyWait(tick - pending.getValue());
-            reconcile(id, false, pending.getValue());
+            var entry = online.get(id);
+            if (entry != null) {
+                metrics.dirtyWait(tick - pending.getValue());
+                reconcile(players, id, entry, false, pending.getValue());
+            }
         }
         for (int count = 0; count < FALLBACK_LIMIT && !fallback.isEmpty()
                 && fallback.firstKey() <= tick; count++) {
@@ -159,10 +178,14 @@ final class PlayerTracker {
             if (bucket.getValue().isEmpty()) {
                 fallback.pollFirstEntry();
             }
-            scheduleFallback(id, online.get(id), Math.max(bucket.getKey() + PERIOD, tick + 1));
+            var entry = online.get(id);
+            if (entry == null || entry.fallbackDue != bucket.getKey()) {
+                continue;
+            }
+            scheduleFallback(id, entry, Math.max(bucket.getKey() + PERIOD, tick + 1));
             metrics.fallbackWait(tick - bucket.getKey());
-            if (!dirty.containsKey(id) && online.get(id).lastCheckedTick != tick) {
-                reconcile(id, true, tick);
+            if (!dirty.containsKey(id) && entry.lastCheckedTick != tick) {
+                reconcile(players, id, entry, true, tick);
             }
         }
         metrics.tick(System.nanoTime() - start);
@@ -171,19 +194,24 @@ final class PlayerTracker {
         }
     }
 
-    private void reconcile(UUID id, boolean fromFallback, long queuedAt) {
-        var entry = online.get(id);
-        entry.lastCheckedTick = tick;
+    private void reconcile(PlayerList players, UUID id, Online entry, boolean fromFallback, long queuedAt) {
         var player = entry.player;
+        if (players.getPlayer(id) != player) {
+            forget(id, entry);
+            return;
+        }
+        entry.lastCheckedTick = tick;
         boolean corrected = refreshIndex(id, entry);
         if (hasRules() && player.isAlive() && player.getTags().contains("player")) {
-            checking = id;
+            checking = player;
             try {
                 int count = RefillRules.count(player);
                 if (count >= 2) {
                     RefillRules.clear(player);
-                    dirty.putIfAbsent(id, tick);
-                    metrics.queueDepth(dirty.size());
+                    if (online.get(id) == entry) {
+                        dirty.putIfAbsent(id, tick);
+                        metrics.queueDepth(dirty.size());
+                    }
                     corrected = true;
                 } else if (count == 0 && RefillRules.grant(player, chooseRule(entry))) {
                     metrics.grantWait(tick - queuedAt);

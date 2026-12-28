@@ -4,7 +4,6 @@ import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
-import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.fabric.api.resource.ResourceManagerHelper;
 import net.fabricmc.fabric.api.resource.ResourcePackActivationType;
@@ -50,22 +49,22 @@ public final class MagicRefill {
                 runtime.tracker().report();
             }
         });
-        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
-            var state = tracker(server);
+        // Connection teardown may run on Netty. Keep membership and the tick queues on the server thread.
+        ServerPlayerEvents.JOIN.register(player -> {
+            var state = state(player);
             if (state != null) {
-                state.add(handler.getPlayer());
+                state.add(player);
             }
         });
-        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
-            var state = tracker(server);
+        ServerPlayerEvents.LEAVE.register(player -> {
+            var state = state(player);
             if (state != null) {
-                state.remove(handler.getPlayer().getUUID());
+                state.remove(player);
             }
         });
         ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, player, alive) -> {
             var state = state(player);
-            if (state != null) {
-                state.remove(player.getUUID());
+            if (state != null && state.remove(oldPlayer)) {
                 state.add(player);
             }
         });
@@ -81,7 +80,7 @@ public final class MagicRefill {
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             var state = tracker(server);
             if (state != null) {
-                state.tick();
+                state.tick(server.getPlayerList());
             }
         });
     }
