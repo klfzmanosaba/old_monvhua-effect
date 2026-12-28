@@ -18,6 +18,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.phys.Vec3;
 import java.util.ArrayList;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -90,6 +91,22 @@ public final class DissolveServerController {
         if (removed != null) {
             broadcastStop(removed, reason);
         }
+    }
+
+    /** Capture the active countdown before a transactional teleport. Run only after returning to the original world. */
+    public static Optional<Runnable> captureWorldChange(ServerPlayer player) {
+        var id = player.getUUID();
+        var state = STATES.get(id);
+        if (state == null) {
+            return Optional.empty();
+        }
+        return Optional.of(() -> {
+            var restored = state.withEntityId(player.getId());
+            if (player.isAlive() && !player.hasDisconnected() && STATES.putIfAbsent(id, restored) == null) {
+                DissolveLock.lock(id);
+                broadcastStart(player.getServer(), restored);
+            }
+        });
     }
 
     public static boolean isDissolving(UUID targetUuid) {

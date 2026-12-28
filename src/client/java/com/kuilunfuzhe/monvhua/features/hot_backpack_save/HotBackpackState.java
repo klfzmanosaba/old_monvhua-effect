@@ -4,16 +4,16 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 public final class HotBackpackState {
     public Map<String, PlayerRecord> records = new LinkedHashMap<>();
-    public Map<String, Snapshot> pendingApply = new LinkedHashMap<>();
-    public Map<String, Snapshot> undo = new LinkedHashMap<>();
+    public Set<String> slotUndoTargets = Set.of();
+    public String undoTarget;
 
     public void sanitize() {
         if (records == null) records = new LinkedHashMap<>();
-        if (pendingApply == null) pendingApply = new LinkedHashMap<>();
-        if (undo == null) undo = new LinkedHashMap<>();
         for (PlayerRecord record : records.values()) {
             record.sanitize();
         }
@@ -39,6 +39,8 @@ public final class HotBackpackState {
         public String name = "";
         public String roleTag = "";
         public long timestamp;
+        public UUID archiveId;
+        public long revision;
         public String reason = "";
         public List<String> items = new ArrayList<>();
         public List<String> tags = new ArrayList<>();

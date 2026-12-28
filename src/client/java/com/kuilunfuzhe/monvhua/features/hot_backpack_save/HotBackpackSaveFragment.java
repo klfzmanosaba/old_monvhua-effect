@@ -3,9 +3,11 @@ package com.kuilunfuzhe.monvhua.features.hot_backpack_save;
 import com.google.gson.JsonParser;
 import com.kuilunfuzhe.monvhua.event.tag_pitch;
 import com.kuilunfuzhe.monvhua.gui.CombinedConfigScreen;
+import com.kuilunfuzhe.monvhua.network.SafeClientNetworking;
 import com.kuilunfuzhe.monvhua.network.hot_backpack_save.HotBackpackPackets;
 import com.mojang.serialization.JsonOps;
 import icyllis.modernui.core.Context;
+import icyllis.modernui.core.Core;
 import icyllis.modernui.fragment.Fragment;
 import icyllis.modernui.graphics.drawable.ColorDrawable;
 import icyllis.modernui.graphics.drawable.ShapeDrawable;
@@ -65,16 +67,19 @@ public class HotBackpackSaveFragment extends Fragment {
     private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
             .withLocale(Locale.ROOT)
             .withZone(ZoneId.systemDefault());
-    private static HotBackpackSaveFragment active;
+    private static volatile HotBackpackSaveFragment active;
 
     private final Screen parent;
     private final List<InventorySlotsView> slotGrids = new ArrayList<>();
     private CreativePickerView creativePicker;
     private HotBackpackState state = HotBackpackSaveClient.state();
     private String selectedUuid = "";
-    private long selectedTimestamp;
+    private UUID selectedArchiveId;
+    private HotBackpackState.Snapshot displayedPreview;
     private String applyTargetUuid = "";
-    private ItemStack cursorStack = ItemStack.EMPTY;
+    private String undoTargetUuid = HotBackpackSaveClient.undoTarget();
+    private Button undoButton;
+    private final SlotCursor cursor = HotBackpackSaveClient.cursor();
     private int leftPaneWidth = LEFT_WIDTH;
     private int rightPaneWidth = RIGHT_WIDTH;
     private int selfPaneHeight = SELF_PANEL_HEIGHT;
@@ -112,9 +117,27 @@ public class HotBackpackSaveFragment extends Fragment {
         }
     }
 
-    public static void receiveState(HotBackpackState nextState) {
-        if (active != null) {
-            active.applyState(nextState);
+    static void receiveState(SlotCursor owner, HotBackpackState nextState) {
+        var screen = active;
+        if (screen != null && screen.cursor == owner) {
+            Core.postOnUiThread(() -> {
+                if (active == screen && owner == HotBackpackSaveClient.cursor()) {
+                    screen.applyState(nextState);
+                }
+            });
+        }
+    }
+
+    static void receiveOperationResult(SlotCursor owner, HotBackpackPackets.OperationResultS2C result) {
+        if (owner != HotBackpackSaveClient.cursor() || !owner.finish(result.id(), result.accepted(), result.slotUndoToken())) {
+            return;
+        }
+        var screen = active;
+        if (screen != null && screen.cursor == owner) {
+            screen.refreshSlotGrids();
+            var held = owner.held();
+            screen.updateStatus(!result.accepted() ? "操作未成功，手上物品未变"
+                    : held.isEmpty() ? "手上为空" : "手上: " + held.getHoverName().getString());
         }
     }
 
@@ -178,12 +201,17 @@ public class HotBackpackSaveFragment extends Fragment {
     @Override
     public void onPause() {
         super.onPause();
-        if (active == this) {
-            active = null;
-        }
         dismissTargetPopup();
         dismissCreativeListPopup();
         resetResizeCursor();
+    }
+
+    @Override
+    public void onDestroyView() {
+        if (active == this) {
+            active = null;
+        }
+        super.onDestroyView();
     }
 
     private View createLeftPanel(Context ctx) {
@@ -235,32 +263,16 @@ public class HotBackpackSaveFragment extends Fragment {
     }
 
     private void ensureSelection() {
-        state.sanitize();
-        if (!selectedUuid.isBlank() && state.records.containsKey(selectedUuid)) {
-            ensureTimestamp();
-            return;
-        }
-        selectedUuid = "";
-        selectedTimestamp = 0L;
-        List<HotBackpackState.PlayerRecord> records = sortedRecords();
-        if (!records.isEmpty()) {
-            selectedUuid = records.get(0).uuid;
-            ensureTimestamp();
-        }
-    }
-
-    private void ensureTimestamp() {
-        HotBackpackState.PlayerRecord record = state.records.get(selectedUuid);
-        if (record == null || record.history.isEmpty()) {
-            selectedTimestamp = 0L;
-            return;
-        }
-        for (HotBackpackState.Snapshot snapshot : record.history) {
-            if (snapshot.timestamp == selectedTimestamp) {
-                return;
+        if (selectedUuid.isBlank()) {
+            var records = sortedRecords();
+            if (!records.isEmpty()) {
+                selectedUuid = records.getFirst().uuid;
             }
         }
-        selectedTimestamp = record.history.get(0).timestamp;
+        var record = state.records.get(selectedUuid);
+        if (selectedArchiveId == null && record != null && !record.history.isEmpty()) {
+            selectedArchiveId = record.history.getFirst().archiveId;
+        }
     }
 
     private void rebuildAll() {
@@ -291,8 +303,9 @@ public class HotBackpackSaveFragment extends Fragment {
             row.setBackground(panelShape(selected ? 0xAA3A5268 : 0x332A3038, 0x553A4350));
             row.setOnClickListener(v -> {
                 selectedUuid = record.uuid;
-                selectedTimestamp = 0L;
-                ensureTimestamp();
+                undoTargetUuid = "";
+                selectedArchiveId = null;
+                ensureSelection();
                 dismissTargetPopup();
                 dismissCreativeListPopup();
                 scheduleSelectionRefresh();
@@ -304,12 +317,14 @@ public class HotBackpackSaveFragment extends Fragment {
     private void rebuildArchiveSlots() {
         slotGrids.removeIf(grid -> grid.archive);
         archiveSlots.removeAllViews();
-        HotBackpackState.Snapshot snapshot = selectedSnapshot();
+        var snapshot = selectedSnapshot();
+        displayedPreview = snapshot;
         if (selectedLabel != null) {
             selectedLabel.setText(snapshot == null ? "存档预览" : safe(snapshot.name) + " / " + time(snapshot.timestamp));
         }
         if (snapshot == null) {
-            archiveSlots.addView(label(getContext(), "当前玩家还没有存档", 12, 0xFFB6C0CC), blockParams());
+            String message = selectedArchiveId == null ? "当前玩家还没有存档" : "原存档不可用，请刷新并重新选择";
+            archiveSlots.addView(label(getContext(), message, 12, 0xFFB6C0CC), blockParams());
             return;
         }
         InventorySlotsView grid = new InventorySlotsView(getContext(), true);
@@ -360,24 +375,18 @@ public class HotBackpackSaveFragment extends Fragment {
 
         Button paste = button(ctx, "粘贴到自己");
         paste.setOnClickListener(v -> {
-            HotBackpackState.Snapshot snapshot = selectedSnapshot();
-            if (snapshot != null) {
-                UUID sourceId = parseUuid(snapshot.uuid);
-                if (sourceId != null) {
-                    ClientPlayNetworking.send(new HotBackpackPackets.ApplySnapshotToSelfC2S(sourceId, snapshot.timestamp));
-                }
+            var preview = confirmedPreview(displayedPreview);
+            if (preview != null && !SafeClientNetworking.send(new HotBackpackPackets.ApplySnapshotToSelfC2S(preview))) {
+                updateStatus("服务端不支持存档版本确认，请同步更新两端模组");
             }
         });
         rightPanel.addView(paste, blockParams());
 
         Button applyCurrent = button(ctx, "应用当前玩家存档");
         applyCurrent.setOnClickListener(v -> {
-            HotBackpackState.Snapshot snapshot = selectedSnapshot();
-            if (snapshot != null) {
-                UUID sourceId = parseUuid(snapshot.uuid);
-                if (sourceId != null) {
-                    ClientPlayNetworking.send(new HotBackpackPackets.ApplySnapshotC2S(sourceId, snapshot.timestamp, sourceId));
-                }
+            var preview = confirmedPreview(displayedPreview);
+            if (preview != null) {
+                sendApply(preview, preview.sourceUuid());
             }
         });
         rightPanel.addView(applyCurrent, blockParams());
@@ -386,15 +395,9 @@ public class HotBackpackSaveFragment extends Fragment {
         applyTo.setOnClickListener(this::showTargetPopup);
         rightPanel.addView(applyTo, blockParams());
 
-        Button undo = button(ctx, "撤回粘贴");
-        undo.setOnClickListener(v -> {
-            String target = applyTargetUuid.isBlank() ? selectedUuid : applyTargetUuid;
-            UUID targetId = parseUuid(target);
-            if (targetId != null) {
-                ClientPlayNetworking.send(new HotBackpackPackets.UndoApplyC2S(targetId));
-            }
-        });
-        rightPanel.addView(undo, blockParams());
+        undoButton = button(ctx, "");
+        bindUndoTarget();
+        rightPanel.addView(undoButton, blockParams());
 
         rightPanel.addView(title(ctx, "历史记录"), blockParams());
         ScrollView historyScroll = new ScrollView(ctx);
@@ -410,13 +413,19 @@ public class HotBackpackSaveFragment extends Fragment {
         rightPanel.addView(back, blockParams());
     }
 
+    private void sendApply(HotBackpackPackets.Preview preview, UUID target) {
+        if (!SafeClientNetworking.send(new HotBackpackPackets.ApplySnapshotC2S(preview, target))) {
+            updateStatus("服务端不支持存档版本确认，请同步更新两端模组");
+        }
+    }
+
     private void showTargetPopup(View anchor) {
-        HotBackpackState.Snapshot snapshot = selectedSnapshot();
-        if (snapshot == null || root == null) {
-            updateStatus("当前玩家还没有存档");
+        var snapshot = displayedPreview;
+        if (root == null || confirmedPreview(snapshot) == null) {
             return;
         }
         dismissTargetPopup();
+        applyTargetUuid = "";
         Context ctx = getContext();
         LinearLayout panel = panel(ctx);
         panel.addView(title(ctx, "应用当前存档到"), blockParams());
@@ -427,6 +436,11 @@ public class HotBackpackSaveFragment extends Fragment {
             Button row = button(ctx, (record.uuid.equals(applyTargetUuid) ? "✓ " : "") + safeName(record));
             row.setTextColor(playerRowColor(record, false));
             row.setOnClickListener(v -> {
+                var preview = confirmedPreview(snapshot);
+                if (preview == null) {
+                    dismissTargetPopup();
+                    return;
+                }
                 Minecraft client = Minecraft.getInstance();
                 if (!record.uuid.equals(applyTargetUuid)) {
                     applyTargetUuid = record.uuid;
@@ -436,13 +450,9 @@ public class HotBackpackSaveFragment extends Fragment {
                     }
                     return;
                 }
-                if (client.player != null) {
-                    client.player.displayClientMessage(Component.literal("已应用到 " + safeName(record)), true);
-                }
-                UUID sourceId = parseUuid(snapshot.uuid);
                 UUID targetId = parseUuid(record.uuid);
-                if (sourceId != null && targetId != null) {
-                    ClientPlayNetworking.send(new HotBackpackPackets.ApplySnapshotC2S(sourceId, snapshot.timestamp, targetId));
+                if (targetId != null) {
+                    sendApply(preview, targetId);
                 }
                 dismissTargetPopup();
             });
@@ -537,11 +547,11 @@ public class HotBackpackSaveFragment extends Fragment {
     }
 
     private void takeCreativeStack(ItemStack stack, boolean right, boolean middle) {
-        if (stack == null || stack.isEmpty()) {
+        if (cursor.busy() || stack == null || stack.isEmpty()) {
             return;
         }
-        if (right && cursorStack != null && !cursorStack.isEmpty()) {
-            cursorStack = ItemStack.EMPTY;
+        if (right && !cursor.held().isEmpty()) {
+            cursor.pick(ItemStack.EMPTY);
             refreshSlotGrids();
             if (creativePicker != null) {
                 creativePicker.invalidate();
@@ -551,12 +561,12 @@ public class HotBackpackSaveFragment extends Fragment {
         }
         ItemStack copy = stack.copy();
         copy.setCount(right && !middle ? 1 : copy.getMaxStackSize());
-        cursorStack = copy;
+        cursor.pick(copy);
         refreshSlotGrids();
         if (creativePicker != null) {
             creativePicker.invalidate();
         }
-        updateStatus("手上: " + cursorStack.getHoverName().getString());
+        updateStatus("手上: " + copy.getHoverName().getString());
     }
 
     private List<String> modNamespaces() {
@@ -592,15 +602,12 @@ public class HotBackpackSaveFragment extends Fragment {
         }
         for (HotBackpackState.Snapshot snapshot : record.history) {
             Button row = button(getContext(), time(snapshot.timestamp) + actionSuffix(snapshot.reason));
-            row.setTextColor(snapshot.timestamp == selectedTimestamp ? 0xFFFFD36A : 0xFFE8EDF4);
-            row.setOnClickListener(v -> {
-                selectedTimestamp = snapshot.timestamp;
-                scheduleSelectionRefresh();
-            });
+            row.setTextColor(snapshot.archiveId != null && snapshot.archiveId.equals(selectedArchiveId)
+                    ? 0xFFFFD36A : 0xFFE8EDF4);
+            row.setOnClickListener(v -> selectArchive(snapshot));
             row.setOnTouchListener((view, event) -> {
                 if (event.getAction() == MotionEvent.ACTION_UP && event.getButtonState() == MotionEvent.BUTTON_SECONDARY) {
-                    selectedTimestamp = snapshot.timestamp;
-                    scheduleSelectionRefresh();
+                    selectArchive(snapshot);
                     return true;
                 }
                 return false;
@@ -609,122 +616,85 @@ public class HotBackpackSaveFragment extends Fragment {
         }
     }
 
+    private void selectArchive(HotBackpackState.Snapshot snapshot) {
+        selectedArchiveId = snapshot.archiveId;
+        dismissTargetPopup();
+        scheduleSelectionRefresh();
+    }
+
     private void handleSlotClick(boolean archive, int slot, boolean right) {
+        if (cursor.busy()) {
+            return;
+        }
+        SlotCursor.Edit edit = null;
         try {
+            if (!ClientPlayNetworking.canSend(HotBackpackPackets.EditSlotC2S.ID)) {
+                updateStatus("服务端不支持确认槽位修改，请同步更新两端模组");
+                return;
+            }
+            HotBackpackPackets.Preview preview = null;
+            ItemStack current;
             if (archive) {
-                HotBackpackState.Snapshot snapshot = selectedSnapshot();
-                if (snapshot == null) {
+                var snapshot = displayedPreview;
+                preview = confirmedPreview(snapshot);
+                if (preview == null) {
                     return;
                 }
-                snapshot.sanitize();
-                ItemStack next = applyClick(itemFromJson(itemJsonAt(snapshot.items, slot)), right);
-                snapshot.items.set(slot, itemToJson(next));
-                UUID sourceId = parseUuid(snapshot.uuid);
-                if (sourceId != null) {
-                    ClientPlayNetworking.send(new HotBackpackPackets.EditPreviewSlotC2S(sourceId, snapshot.timestamp, slot, itemJsonAt(snapshot.items, slot)));
-                }
+                var ops = Minecraft.getInstance().level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
+                current = ArchiveRestore.item(ops, itemJsonAt(snapshot.items, slot));
             } else {
-                ItemStack next = applyClick(selfSlotStack(slot), right);
-                setClientSelfSlot(slot, next);
-                ClientPlayNetworking.send(new HotBackpackPackets.EditOwnSlotC2S(slot, itemToJson(next)));
+                current = selfSlotStack(slot);
             }
-            refreshSlotGrids();
-            updateStatus(cursorStack.isEmpty() ? "手上为空" : "手上: " + cursorStack.getHoverName().getString());
-        } catch (Exception e) {
-            e.printStackTrace();
+            edit = cursor.begin(current, right);
+            if (edit == null) {
+                return;
+            }
+            HotBackpackSaveClient.sendOperation(cursor, edit.id(), new HotBackpackPackets.EditSlotC2S(
+                    edit.id(), preview, slot, itemToJson(current), itemToJson(edit.slot())));
+        } catch (RuntimeException e) {
+            if (edit != null) {
+                cursor.finish(edit.id(), false, null);
+            }
             updateStatus("槽位点击失败: " + e.getClass().getSimpleName());
+            return;
         }
-    }
-
-    private ItemStack applyClick(ItemStack rawSlotStack, boolean right) {
-        ItemStack slotStack = rawSlotStack == null ? ItemStack.EMPTY : rawSlotStack.copy();
-        if (cursorStack == null) {
-            cursorStack = ItemStack.EMPTY;
-        }
-        if (cursorStack.isEmpty()) {
-            if (slotStack.isEmpty()) {
-                return ItemStack.EMPTY;
-            }
-            if (right) {
-                int taken = (slotStack.getCount() + 1) / 2;
-                cursorStack = slotStack.copy();
-                cursorStack.setCount(taken);
-                slotStack.shrink(taken);
-                return slotStack.isEmpty() ? ItemStack.EMPTY : slotStack;
-            }
-            cursorStack = slotStack.copy();
-            return ItemStack.EMPTY;
-        }
-
-        if (slotStack.isEmpty()) {
-            if (right) {
-                ItemStack placed = cursorStack.copy();
-                placed.setCount(1);
-                cursorStack.shrink(1);
-                normalizeCursor();
-                return placed;
-            }
-            ItemStack placed = cursorStack.copy();
-            cursorStack = ItemStack.EMPTY;
-            return placed;
-        }
-
-        if (ItemStack.isSameItemSameComponents(slotStack, cursorStack)) {
-            int limit = slotStack.getMaxStackSize();
-            if (right) {
-                if (slotStack.getCount() < limit) {
-                    slotStack.grow(1);
-                    cursorStack.shrink(1);
-                    normalizeCursor();
-                }
-                return slotStack;
-            }
-            int moved = Math.min(cursorStack.getCount(), limit - slotStack.getCount());
-            if (moved > 0) {
-                slotStack.grow(moved);
-                cursorStack.shrink(moved);
-                normalizeCursor();
-            }
-            return slotStack;
-        }
-
-        if (!right) {
-            ItemStack oldSlot = slotStack.copy();
-            ItemStack placed = cursorStack.copy();
-            cursorStack = oldSlot;
-            return placed;
-        }
-        return slotStack;
-    }
-
-    private void normalizeCursor() {
-        if (cursorStack == null || cursorStack.isEmpty()) {
-            cursorStack = ItemStack.EMPTY;
-        }
+        updateStatus("正在保存槽位…");
     }
 
     private HotBackpackState.Snapshot selectedSnapshot() {
-        HotBackpackState.PlayerRecord record = state.records.get(selectedUuid);
-        if (record == null) {
-            return null;
-        }
-        for (HotBackpackState.Snapshot snapshot : record.history) {
-            if (snapshot.timestamp == selectedTimestamp) {
-                snapshot.sanitize();
-                return snapshot;
+        var record = state.records.get(selectedUuid);
+        if (record != null && selectedArchiveId != null) {
+            for (var snapshot : record.history) {
+                if (selectedArchiveId.equals(snapshot.archiveId)) {
+                    return snapshot;
+                }
             }
         }
-        if (record.history.isEmpty()) {
+        return null;
+    }
+
+    private HotBackpackPackets.Preview confirmedPreview(HotBackpackState.Snapshot displayed) {
+        if (cursor != HotBackpackSaveClient.cursor()) {
+            updateStatus("连接已变化，请重新打开玩家存档面板");
             return null;
         }
-        HotBackpackState.Snapshot snapshot = record.history.get(0);
-        snapshot.sanitize();
-        selectedTimestamp = snapshot.timestamp;
-        return snapshot;
+        if (displayed == null) {
+            updateStatus(selectedArchiveId == null ? "没有可用的存档预览" : "原存档不可用，请刷新并重新选择");
+            return null;
+        }
+        var current = selectedSnapshot();
+        UUID source = parseUuid(selectedUuid);
+        if (current == null || source == null || !selectedUuid.equals(displayed.uuid)
+                || !current.archiveId.equals(displayed.archiveId)
+                || current.timestamp != displayed.timestamp || current.revision != displayed.revision) {
+            updateStatus("存档预览已过期，请刷新并重新确认原存档");
+            return null;
+        }
+        return new HotBackpackPackets.Preview(source, displayed.timestamp, displayed.archiveId, displayed.revision);
     }
 
     private ItemStack archiveSlotStack(int slot) {
-        HotBackpackState.Snapshot snapshot = selectedSnapshot();
+        var snapshot = displayedPreview;
         return snapshot == null ? ItemStack.EMPTY : itemFromJson(itemJsonAt(snapshot.items, slot));
     }
 
@@ -746,26 +716,26 @@ public class HotBackpackSaveFragment extends Fragment {
         };
     }
 
-    private void setClientSelfSlot(int slot, ItemStack stack) {
-        Minecraft client = Minecraft.getInstance();
-        if (client.player == null) {
-            return;
-        }
-        ItemStack copy = stack == null ? ItemStack.EMPTY : stack.copy();
-        if (slot >= 0 && slot < 36) {
-            client.player.getInventory().setItem(slot, copy);
-        } else {
-            switch (slot) {
-                case 36 -> client.player.setItemSlot(EquipmentSlot.FEET, copy);
-                case 37 -> client.player.setItemSlot(EquipmentSlot.LEGS, copy);
-                case 38 -> client.player.setItemSlot(EquipmentSlot.CHEST, copy);
-                case 39 -> client.player.setItemSlot(EquipmentSlot.HEAD, copy);
-                case 40 -> client.player.setItemSlot(EquipmentSlot.OFFHAND, copy);
-                default -> {
-                }
+    private void bindUndoTarget() {
+        String id = undoTargetUuid.isBlank() ? selectedUuid : undoTargetUuid;
+        var target = state.records.get(id);
+        UUID targetId = parseUuid(id);
+        undoButton.setText(target == null ? "撤回粘贴" : "撤回：" + safeName(target));
+        undoButton.setOnClickListener(v -> {
+            if (targetId == null || target == null || cursor.busy()) {
+                return;
             }
-        }
-        client.player.getInventory().setChanged();
+            if (!ClientPlayNetworking.canSend(HotBackpackPackets.UndoApplyC2S.ID)) {
+                updateStatus("服务端不支持确认撤回，请同步更新两端模组");
+                return;
+            }
+            boolean slotUndo = state.slotUndoTargets.contains(id);
+            var player = Minecraft.getInstance().player;
+            var undo = cursor.beginUndo(slotUndo && player != null && targetId.equals(player.getUUID()));
+            HotBackpackSaveClient.sendOperation(cursor, undo.id(),
+                    new HotBackpackPackets.UndoApplyC2S(undo.id(), targetId, slotUndo, undo.token()));
+            updateStatus("正在撤回…");
+        });
     }
 
     private void refreshSlotGrids() {
@@ -787,7 +757,8 @@ public class HotBackpackSaveFragment extends Fragment {
             return ItemStack.EMPTY;
         }
         try {
-            return ItemStack.CODEC.parse(JsonOps.INSTANCE, JsonParser.parseString(json)).result().orElse(ItemStack.EMPTY);
+            var ops = Minecraft.getInstance().level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
+            return ItemStack.CODEC.parse(ops, JsonParser.parseString(json)).result().orElse(ItemStack.EMPTY);
         } catch (Exception ignored) {
             return ItemStack.EMPTY;
         }
@@ -797,7 +768,8 @@ public class HotBackpackSaveFragment extends Fragment {
         if (stack == null || stack.isEmpty()) {
             return "";
         }
-        return ItemStack.CODEC.encodeStart(JsonOps.INSTANCE, stack).result().map(HotBackpackSaveClient.GSON::toJson).orElse("");
+        var ops = Minecraft.getInstance().level.registryAccess().createSerializationContext(JsonOps.INSTANCE);
+        return ItemStack.CODEC.encodeStart(ops, stack).getOrThrow().toString();
     }
 
     private void updateStatus(String status) {
@@ -888,6 +860,9 @@ public class HotBackpackSaveFragment extends Fragment {
     private void applyState(HotBackpackState nextState) {
         state = nextState == null ? new HotBackpackState() : nextState;
         state.sanitize();
+        if (state.undoTarget != null) {
+            undoTargetUuid = state.undoTarget;
+        }
         ensureSelection();
         scheduleStateRefresh();
     }
@@ -922,6 +897,9 @@ public class HotBackpackSaveFragment extends Fragment {
         try {
             rebuildPlayers();
             rebuildArchiveSlots();
+            if (undoButton != null) {
+                bindUndoTarget();
+            }
             if (historyList != null) {
                 rebuildHistory();
             }
@@ -1721,6 +1699,7 @@ public class HotBackpackSaveFragment extends Fragment {
                         }
                     }
                 }
+                var cursorStack = cursor.held();
                 if (!cursorStack.isEmpty() && mouseX >= 0 && mouseY >= 0 && mouseX < PICKER_WIDTH && mouseY < PICKER_HEIGHT) {
                     context.renderItem(cursorStack, mouseX - 8, mouseY - 8);
                     context.renderItemDecorations(client.font, cursorStack, mouseX - 8, mouseY - 8);
@@ -1923,6 +1902,7 @@ public class HotBackpackSaveFragment extends Fragment {
                         hoveredStack = stack;
                     }
                 }
+                var cursorStack = cursor.held();
                 if (mouseInside && !cursorStack.isEmpty()) {
                     context.renderItem(cursorStack, localMouseX - 8, localMouseY - 8);
                     context.renderItemDecorations(client.font, cursorStack, localMouseX - 8, localMouseY - 8);
