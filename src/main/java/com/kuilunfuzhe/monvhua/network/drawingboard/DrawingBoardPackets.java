@@ -4,6 +4,7 @@ import com.kuilunfuzhe.monvhua.MonvhuaMod;
 import com.kuilunfuzhe.monvhua.features.paint.PaintOverlayStore;
 import com.kuilunfuzhe.monvhua.features.paint.PaintPaperStore;
 import com.kuilunfuzhe.monvhua.features.paint.drawingboard.DrawingBoardBlockEntity;
+import com.kuilunfuzhe.monvhua.features.sidehotbar.SideHotbar;
 import com.kuilunfuzhe.monvhua.item.config.PaintConfig;
 import com.kuilunfuzhe.monvhua.item.paint.PaintBrushItem;
 import com.kuilunfuzhe.monvhua.item.paint.PaintItems;
@@ -19,15 +20,17 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
-import net.minecraft.world.InteractionHand;
+import net.minecraft.world.Container;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Supplier;
 
 public final class DrawingBoardPackets {
     private static final double INTERACTION_DISTANCE_SQUARED = 64.0D;
-    private static final int EMPTY_COLOR = 0;
     private static final int WHITE_COLOR = 0xFFFFFFFF;
 
     private DrawingBoardPackets() {
@@ -150,53 +153,113 @@ public final class DrawingBoardPackets {
                 || !(world.getBlockEntity(pos) instanceof DrawingBoardBlockEntity board)) {
             return;
         }
-        if (!hasPaintPaper(player)) {
-            player.displayClientMessage(Component.literal("Drawing board: need paint paper"), true);
-            return;
-        }
+        var inventory = player.getInventory();
+        int side = SideHotbar.selected(player);
+        PaperSlot hand = side >= 0 ? new PaperSlot(SideHotbar.of(player), side) : new PaperSlot(inventory, inventory.getSelectedSlot());
+        PaperSaveResult result = saveCanvasToPaper(inventory, hand, PaintItems.PAINT_PAPER,
+                board.getCanvasWidth(), board.getCanvasHeight(), board::copyPixels, () -> PaintPaperStore.get(world));
+        String message = switch (result) {
+            case SAVED -> "Drawing board: copied to paint paper";
+            case NO_PAPER -> "Drawing board: need blank paint paper";
+            case NO_SPACE -> "Drawing board: no room for the finished paper";
+            case EMPTY_CANVAS -> "Drawing board: nothing to copy";
+        };
+        player.displayClientMessage(Component.literal(message), true);
+    }
 
-        int boardWidth = board.getCanvasWidth();
-        int boardHeight = board.getCanvasHeight();
-        List<PaintPaperStore.Cell> cells = createPaperCells(board.copyPixels(), boardWidth, boardHeight);
-        if (cells.isEmpty()) {
-            player.displayClientMessage(Component.literal("Drawing board: nothing to copy"), true);
-            return;
-        }
-
-        int paperSize = Math.max(
-                Mth.ceil((float) boardWidth / PaintOverlayStore.SIZE),
-                Mth.ceil((float) boardHeight / PaintOverlayStore.SIZE)
-        );
-        ItemStack saved = PaintPaperItem.createSavedPaper(world, "Drawing Board Paper", paperSize, cells);
-        if (replacePaintPaper(player, saved)) {
-            player.displayClientMessage(Component.literal("Drawing board: copied to paint paper"), true);
+    record PaperSlot(Container owner, int index) {
+        ItemStack stack() {
+            return owner.getItem(index);
         }
     }
 
-    private static List<PaintPaperStore.Cell> createPaperCells(int[] boardPixels, int boardWidth, int boardHeight) {
-        List<PaintPaperStore.Cell> cells = new ArrayList<>();
+    static PaperSaveResult saveCanvasToPaper(Inventory inventory, PaperSlot hand, Item paperItem, int boardWidth, int boardHeight,
+            Supplier<int[]> boardPixels, Supplier<PaintPaperStore> paperStore) {
+        PaperSlot source = findBlankPaper(inventory, hand, paperItem, false);
+        if (source == null) {
+            return PaperSaveResult.NO_PAPER;
+        }
+        int free = -1;
+        if (source.stack().getCount() > 1) {
+            free = inventory.getFreeSlot();
+            if (free < 0) {
+                source = findBlankPaper(inventory, hand, paperItem, true);
+                if (source == null) {
+                    return PaperSaveResult.NO_SPACE;
+                }
+            }
+        }
+
         int cellsX = Mth.ceil((float) boardWidth / PaintOverlayStore.SIZE);
         int cellsY = Mth.ceil((float) boardHeight / PaintOverlayStore.SIZE);
+        List<PaintPaperStore.Cell> cells = createPaperCells(boardPixels.get(), boardWidth, boardHeight, cellsX, cellsY);
+        if (cells.isEmpty()) {
+            return PaperSaveResult.EMPTY_CANVAS;
+        }
+
+        PaintPaperStore store = paperStore.get();
+        ItemStack saved = new ItemStack(paperItem);
+        PaintPaperStore.PaperData data = PaintPaperItem.prepareSavedPaper(saved, "Drawing Board Paper",
+                Math.max(cellsX, cellsY), cells);
+        if (free >= 0) {
+            source.stack().shrink(1);
+            inventory.setItem(free, saved);
+        } else {
+            source.owner().setItem(source.index(), saved);
+        }
+        if (source.owner() != inventory) {
+            source.owner().setChanged();
+        }
+        inventory.setChanged();
+        store.put(data);
+        return PaperSaveResult.SAVED;
+    }
+
+    private static PaperSlot findBlankPaper(Inventory inventory, PaperSlot hand, Item paperItem, boolean singleOnly) {
+        if (isBlankPaper(hand.stack(), paperItem, singleOnly)) {
+            return hand;
+        }
+        if (isBlankPaper(inventory.getItem(Inventory.SLOT_OFFHAND), paperItem, singleOnly)) {
+            return new PaperSlot(inventory, Inventory.SLOT_OFFHAND);
+        }
+        var contents = inventory.getNonEquipmentItems();
+        for (int slot = 0; slot < contents.size(); slot++) {
+            if (isBlankPaper(contents.get(slot), paperItem, singleOnly)) {
+                return new PaperSlot(inventory, slot);
+            }
+        }
+        return null;
+    }
+
+    private static boolean isBlankPaper(ItemStack stack, Item paperItem, boolean singleOnly) {
+        return !stack.isEmpty() && stack.is(paperItem) && (!singleOnly || stack.getCount() == 1)
+                && !PaintPaperItem.hasPaperContent(stack);
+    }
+
+    private static List<PaintPaperStore.Cell> createPaperCells(int[] boardPixels, int boardWidth, int boardHeight,
+                                                               int cellsX, int cellsY) {
+        List<PaintPaperStore.Cell> cells = new ArrayList<>();
+        int size = PaintOverlayStore.SIZE;
         for (int cellY = 0; cellY < cellsY; cellY++) {
+            int boardY = cellY * size;
+            int height = Math.min(size, boardHeight - boardY);
             for (int cellX = 0; cellX < cellsX; cellX++) {
-                int[] pixels = new int[PaintOverlayStore.FACE_PIXELS];
-                boolean visible = false;
-                for (int y = 0; y < PaintOverlayStore.SIZE; y++) {
-                    for (int x = 0; x < PaintOverlayStore.SIZE; x++) {
-                        int boardX = cellX * PaintOverlayStore.SIZE + x;
-                        int boardY = cellY * PaintOverlayStore.SIZE + y;
-                        int color = EMPTY_COLOR;
-                        if (boardX < boardWidth && boardY < boardHeight) {
-                            color = boardPixels[boardY * boardWidth + boardX];
-                            if (color == WHITE_COLOR || (color >>> 24) == 0) {
-                                color = EMPTY_COLOR;
-                            }
+                int boardX = cellX * size;
+                int width = Math.min(size, boardWidth - boardX);
+                int[] pixels = null;
+                for (int y = 0; y < height; y++) {
+                    for (int x = 0; x < width; x++) {
+                        int color = boardPixels[(boardY + y) * boardWidth + boardX + x];
+                        if (color == WHITE_COLOR || (color >>> 24) == 0) {
+                            continue;
                         }
-                        pixels[y * PaintOverlayStore.SIZE + x] = color;
-                        visible |= color != EMPTY_COLOR;
+                        if (pixels == null) {
+                            pixels = new int[PaintOverlayStore.FACE_PIXELS];
+                        }
+                        pixels[y * size + x] = color;
                     }
                 }
-                if (visible) {
+                if (pixels != null) {
                     cells.add(new PaintPaperStore.Cell(cellX, cellY, pixels));
                 }
             }
@@ -204,16 +267,11 @@ public final class DrawingBoardPackets {
         return cells;
     }
 
-    private static boolean hasPaintPaper(ServerPlayer player) {
-        if (isPaintPaper(player.getMainHandItem()) || isPaintPaper(player.getOffhandItem())) {
-            return true;
-        }
-        for (int slot = 0; slot < player.getInventory().getContainerSize(); slot++) {
-            if (isPaintPaper(player.getInventory().getItem(slot))) {
-                return true;
-            }
-        }
-        return false;
+    enum PaperSaveResult {
+        SAVED,
+        NO_PAPER,
+        NO_SPACE,
+        EMPTY_CANVAS
     }
 
     private static ItemStack findPaintBrush(ServerPlayer player) {
@@ -326,28 +384,6 @@ public final class DrawingBoardPackets {
         private double totalRemaining() {
             return firstRemaining + secondRemaining;
         }
-    }
-
-    private static boolean replacePaintPaper(ServerPlayer player, ItemStack saved) {
-        if (isPaintPaper(player.getMainHandItem())) {
-            player.setItemInHand(InteractionHand.MAIN_HAND, saved);
-            return true;
-        }
-        if (isPaintPaper(player.getOffhandItem())) {
-            player.setItemInHand(InteractionHand.OFF_HAND, saved);
-            return true;
-        }
-        for (int slot = 0; slot < player.getInventory().getContainerSize(); slot++) {
-            if (isPaintPaper(player.getInventory().getItem(slot))) {
-                player.getInventory().setItem(slot, saved);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean isPaintPaper(ItemStack stack) {
-        return !stack.isEmpty() && stack.getItem() == PaintItems.PAINT_PAPER;
     }
 
     private static void broadcast(ServerLevel world, BlockPos pos, int width, int height, int[] pixels) {

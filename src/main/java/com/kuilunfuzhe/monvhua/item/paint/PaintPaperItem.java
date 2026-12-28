@@ -62,6 +62,11 @@ public class PaintPaperItem extends Item {
         return getPaperId(stack) != null;
     }
 
+    public static boolean hasPaperContent(ItemStack stack) {
+        CustomData data = stack.get(DataComponents.CUSTOM_DATA);
+        return data != null && (data.contains(DATA_ID) || data.contains(DATA_IMPORTED_IMAGE));
+    }
+
     public static boolean isImportedImage(ItemStack stack) {
         CompoundTag data = getData(stack);
         return data != null && data.getBooleanOr(DATA_IMPORTED_IMAGE, false);
@@ -81,16 +86,17 @@ public class PaintPaperItem extends Item {
     }
 
     public static ItemStack createSavedPaper(ServerLevel world, String displayName, int size, List<PaintPaperStore.Cell> cells) {
-        UUID id = UUID.randomUUID();
-        PaintPaperStore.get(world).put(new PaintPaperStore.PaperData(
-                id,
-                size,
-                cells
-        ));
         ItemStack stack = new ItemStack(PaintItems.PAINT_PAPER);
+        PaintPaperStore.get(world).put(prepareSavedPaper(stack, displayName, size, cells));
+        return stack;
+    }
+
+    public static PaintPaperStore.PaperData prepareSavedPaper(ItemStack stack, String displayName, int size,
+                                                            List<PaintPaperStore.Cell> cells) {
+        UUID id = UUID.randomUUID();
         writePaperData(stack, id, size);
         stack.set(DataComponents.CUSTOM_NAME, Component.literal(displayName));
-        return stack;
+        return new PaintPaperStore.PaperData(id, size, cells);
     }
 
     public static void useFromEditor(ServerLevel world, ServerPlayer player, ItemStack stack, BlockPos origin, Direction face, boolean save) {
